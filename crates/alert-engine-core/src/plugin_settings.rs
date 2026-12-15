@@ -11,6 +11,7 @@ pub const GITHUB_REPO_URL: &str = "https://github.com/Kurei1/Better-Alerts";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/Kurei1/Better-Alerts/releases";
+pub const SUPPORT_DEV_URL: &str = "https://kurei.kureiuser.workers.dev";
 
 fn default_true() -> bool {
     true

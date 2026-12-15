@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use alert_engine_core::plugin_settings::{
     check_for_updates, clear_webview2_cache, data_dir_path, load_global_settings,
     reset_global_settings, save_global_settings, GlobalPluginSettings, UpdateCheckResult,
-    GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION,
+    GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -53,6 +53,7 @@ const IDC_BTN_CLEAR_CACHE: i32 = 203;
 const IDC_BTN_CHECK_UPDATE: i32 = 204;
 const IDC_BTN_OPEN_DIR: i32 = 205;
 const IDC_BTN_OPEN_GITHUB: i32 = 206;
+const IDC_BTN_SUPPORT: i32 = 207;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -513,6 +514,32 @@ unsafe fn draw_pill_button(
     );
 }
 
+unsafe fn draw_support_button(hdc: HDC, rect: RECT, pressed: bool, font: HFONT) {
+    let parent_fill = CreateSolidBrush(COL_BG);
+    let _ = FillRect(hdc, &rect, parent_fill);
+    let _ = DeleteObject(parent_fill);
+
+    let fill = if pressed { rgb(82, 28, 54) } else { rgb(54, 21, 38) };
+    let border = if pressed { rgb(249, 168, 212) } else { rgb(244, 114, 182) };
+    draw_round_box(hdc, rect, 18, fill, border);
+
+    let heart_rect = RECT {
+        left: rect.left + 12,
+        top: rect.top,
+        right: rect.left + 32,
+        bottom: rect.bottom,
+    };
+    draw_text_rect(hdc, "♥", heart_rect, font, rgb(251, 113, 133), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    let text_rect = RECT {
+        left: rect.left + 26,
+        top: rect.top,
+        right: rect.right - 8,
+        bottom: rect.bottom,
+    };
+    draw_text_rect(hdc, "Support Dev", text_rect, font, rgb(255, 241, 246), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 unsafe fn set_status(hwnd: HWND, state: &mut DialogState, text: String, tone: StatusTone) {
     state.status_text = text;
     state.status_tone = tone;
@@ -542,6 +569,9 @@ unsafe extern "system" fn dialog_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             let state = &*(cs.lpCreateParams as *const DialogState);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+
+            // Support Dev capsule button in header
+            add_ctrl(hwnd, hinst, w!("Button"), "Support Dev", WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP, 374, 18, 130, 32, IDC_BTN_SUPPORT, state.font_bold);
 
             // Owner-drawn pill toggle rows inside the WebView2 Flags card
             add_ctrl(hwnd, hinst, w!("Button"), "", WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP, 36, 98, 452, 42, IDC_FORCE_GPU, state.font_bold);
@@ -610,11 +640,11 @@ unsafe extern "system" fn dialog_wnd_proc(
                 );
                 draw_text_rect(
                     hdc,
-                    &format!("Global Edge WebView2 GPU settings  •  {GITHUB_REPO}"),
-                    RECT { left: 66, top: 41, right: 510, bottom: 60 },
+                    &format!("Edge WebView2 GPU  •  {GITHUB_REPO}"),
+                    RECT { left: 66, top: 41, right: 366, bottom: 60 },
                     state.font_small,
                     COL_MUTED,
-                    DT_LEFT | DT_SINGLELINE,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
                 // Main Settings Card
@@ -716,6 +746,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 IDC_BTN_CHECK_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, false, "Check for Updates", state.font_bold),
                 IDC_BTN_OPEN_DIR => draw_pill_button(dis.hDC, dis.rcItem, pressed, false, "Open Data Folder", state.font_bold),
                 IDC_BTN_OPEN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, false, "Open GitHub", state.font_bold),
+                IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, state.font_bold),
                 _ => {}
             }
             LRESULT(1)
@@ -814,6 +845,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                     open_url_or_path(&dir.to_string_lossy());
                 }
                 IDC_BTN_OPEN_GITHUB => open_url_or_path(GITHUB_REPO_URL),
+                IDC_BTN_SUPPORT => open_url_or_path(SUPPORT_DEV_URL),
                 _ => {}
             }
             LRESULT(0)

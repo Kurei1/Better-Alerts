@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use alert_engine_core::backend_loader::backends_root_dir;
 use alert_engine_core::plugin_settings::{
     check_for_updates, load_global_settings, save_global_settings, settings_file_path,
-    UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION,
+    UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use alert_engine_core::slobs_ui_patcher::{
     ensure_streamlabs_ui_patched, restore_streamlabs_ui, PatchStatus,
@@ -80,6 +80,7 @@ const IDC_BTN_INSTALL: i32 = 201;
 const IDC_BTN_UNINSTALL: i32 = 202;
 const IDC_BTN_UPDATE: i32 = 203;
 const IDC_BTN_GITHUB: i32 = 204;
+const IDC_BTN_SUPPORT: i32 = 205;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -946,6 +947,32 @@ unsafe fn draw_pill_button(
     draw_text_rect(hdc, label, rect, font, text_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+unsafe fn draw_support_button(hdc: HDC, rect: RECT, pressed: bool, font: HFONT) {
+    let clear = CreateSolidBrush(COL_BG);
+    let _ = FillRect(hdc, &rect, clear);
+    let _ = DeleteObject(clear);
+
+    let fill = if pressed { rgb(82, 28, 54) } else { rgb(54, 21, 38) };
+    let border = if pressed { rgb(249, 168, 212) } else { rgb(244, 114, 182) };
+    draw_round_box(hdc, rect, 18, fill, border);
+
+    let heart_rect = RECT {
+        left: rect.left + 12,
+        top: rect.top,
+        right: rect.left + 32,
+        bottom: rect.bottom,
+    };
+    draw_text_rect(hdc, "♥", heart_rect, font, rgb(251, 113, 133), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    let text_rect = RECT {
+        left: rect.left + 26,
+        top: rect.top,
+        right: rect.right - 8,
+        bottom: rect.bottom,
+    };
+    draw_text_rect(hdc, "Support Dev", text_rect, font, rgb(255, 241, 246), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 unsafe fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a mut SetupState> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState;
     if ptr.is_null() { None } else { Some(&mut *ptr) }
@@ -975,6 +1002,20 @@ unsafe extern "system" fn setup_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             let state = &*(cs.lpCreateParams as *const SetupState);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+
+            add_ctrl(
+                hwnd,
+                hinst,
+                w!("Button"),
+                "Support Dev",
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                414,
+                18,
+                130,
+                32,
+                IDC_BTN_SUPPORT,
+                state.font_bold,
+            );
 
             add_ctrl(
                 hwnd,
@@ -1104,11 +1145,11 @@ unsafe extern "system" fn setup_wnd_proc(
                 );
                 draw_text_rect(
                     hdc,
-                    "Hardware WebView2 GPU Alert Source for Streamlabs Desktop",
-                    RECT { left: 66, top: 41, right: 544, bottom: 60 },
+                    "WebView2 GPU Alert Source for Streamlabs",
+                    RECT { left: 66, top: 41, right: 406, bottom: 60 },
                     state.font_small,
                     COL_MUTED,
-                    DT_LEFT | DT_SINGLELINE,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
                 // Streamlabs Location Card
@@ -1211,6 +1252,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
                 IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
                 IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
+                IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, state.font_bold),
                 _ => {}
             }
             LRESULT(1)
@@ -1294,6 +1336,7 @@ unsafe extern "system" fn setup_wnd_proc(
                     });
                 }
                 IDC_BTN_GITHUB => open_url(GITHUB_REPO_URL),
+                IDC_BTN_SUPPORT => open_url(SUPPORT_DEV_URL),
                 _ => {}
             }
             LRESULT(0)
