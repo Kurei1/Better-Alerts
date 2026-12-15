@@ -1,57 +1,128 @@
+<div align="center">
+
+<p dir="rtl">
+  <strong>بسم الله الرحمان الرحيم</strong><br />
+  اللهم علمنا ما ينفعنا، وانفعنا بما علمتنا، وزدنا علما
+</p>
+
+<img src="assets/better-alerts-256.png" width="96" alt="Better Alerts Icon" />
+
 # Better Alerts
 
-High-performance native **Edge WebView2 GPU** alert source plugin for **Streamlabs Desktop** (`libobs` / `obs-studio-node`).
+**Hardware-Accelerated Edge WebView2 GPU Alert Source for Streamlabs Desktop**
 
-Better Alerts replaces the sluggish Chromium Embedded Framework (CEF) browser source with a lightweight native host plugin (`alert-engine-host.dll`) paired with an out-of-process hardware-accelerated **WebView2 GPU** backend (`backend_webview2_gpu.dll`) capturing transparent frames via **Windows Graphics Capture** directly into a **Direct3D 11 shared GPU texture**.
+[![Platform](https://img.shields.io/badge/Windows-10%2F11%20(64--bit)-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Kurei1/Better-Alerts/releases)
+[![Rust](https://img.shields.io/badge/Rust-WebView2%20GPU-DEA584?style=for-the-badge&logo=rust&logoColor=black)](https://www.rust-lang.org)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge)](LICENSE)
+<br />
+[![GitHub Downloads](https://img.shields.io/github/downloads/Kurei1/Better-Alerts/total?style=for-the-badge&logo=github&color=10B981&label=Downloads&cacheSeconds=3600)](https://github.com/Kurei1/Better-Alerts/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/Kurei1/Better-Alerts?style=for-the-badge&logo=github&color=F59E0B&label=Stars&cacheSeconds=3600)](https://github.com/Kurei1/Better-Alerts/stargazers)
+[![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/kurei1)
 
-## Download & Install (Recommended)
+[Project Page & Support](https://kurei.kureiuser.workers.dev/) · [Download Latest Release](https://github.com/Kurei1/Better-Alerts/releases/latest) · [Report a Bug](https://github.com/Kurei1/Better-Alerts/issues)
 
-1. Download the latest **`BetterAlerts-Setup.exe`** from [Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
-2. Double-click **`BetterAlerts-Setup.exe`** (accept the Windows Administrator prompt).
-3. Verify your **Streamlabs Desktop** folder (auto-detected) and click **Install / Repair**.
-4. Open Streamlabs Desktop → **Add Source (+)** → **Better Alerts**.
+</div>
 
-> To uninstall cleanly and restore Streamlabs Desktop's original UI files, open `BetterAlerts-Setup.exe` and click **Uninstall**.
+---
 
-## Source Properties
+## Overview
 
-- **Alert URL** — Paste any widget or browser alert URL (TikFinity, StreamElements, Streamlabs, local HTML5/WebM pages).
-- **Width / Height** — Canvas capture dimensions (default `1280 × 720`).
-- **Mute Audio** — Mutes or unmutes the WebView2 page natively (`ICoreWebView2_8::SetIsMuted`).
-- **Reload Page** — Reloads the current alert URL immediately.
-- **Open Plugin Settings** — Opens global Better Alerts settings.
-- **Status** — Live playback / URL state readout.
+**Better Alerts** is a free, open-source native `libobs` source plugin for **Streamlabs Desktop** (`obs-studio-node`), built for streamers who want 100% browser-identical stream alerts without sluggish Chromium Embedded Framework (CEF) browser-source overhead.
 
-## Global Plugin Settings
+Everything renders locally on your GPU via **Microsoft Edge WebView2** + **DirectComposition** and is captured zero-copy through **Windows Graphics Capture** straight into a **Direct3D 11 shared texture** (`OBS_EFFECT_PREMULTIPLIED_ALPHA`) — preserving every animation timing, custom font, sound effect, shader, transparency mask, and dashboard rule (TikFinity, StreamElements, Streamlabs, custom HTML5/WebM) exactly as it plays in a real browser.
 
-Accessible via the **Open Plugin Settings** button inside source properties (saved in `%APPDATA%\slobs-client\alert-backends\webview2-gpu\settings.json`):
+---
 
-- **Force GPU Hardware Acceleration** (`--ignore-gpu-blocklist`, enabled by default)
-- **Disable Background Throttling & Occlusion Sleep** (`--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows`, enabled by default)
-- **Allow Media & Audio Autoplay Without Click** (`--autoplay-policy=no-user-gesture-required`, enabled by default)
-- **Extra Chromium / WebView2 Flags** — Optional advanced flags
-- **Reset to Defaults** — Restores all performance flags to their recommended defaults
-- **Clear Browser Cache** — Clears stored WebView2 cache/userdata
-- **Check for Updates** — Checks GitHub Releases (`Kurei1/Better-Alerts`) for newer versions
+## Installation & Uninstall
 
-## Requirements
+### 1-Click Installer (Recommended)
+1. Download the latest **`BetterAlerts-Setup.exe`** from [GitHub Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
+2. Double-click **`BetterAlerts-Setup.exe`** (accept the Windows Administrator UAC prompt).
+3. Verify your auto-detected **Streamlabs Desktop** folder (or click **Browse...**) and check **Environment Status**.
+4. Click **Install / Repair**.
+5. Open Streamlabs Desktop → **Add Source (+)** → **Better Alerts**.
 
-- Windows 10 / 11 (64-bit)
-- **Streamlabs Desktop**
-- **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10)
+### Clean Uninstall
+Open **`BetterAlerts-Setup.exe`** and click **Uninstall** — it automatically closes Streamlabs Desktop if running, restores your original `resources/app.asar` from `app.asar.bak`, removes `force-local-bundles`, deletes `alert-engine-host.dll`, and cleans up `%APPDATA%\slobs-client\alert-backends\webview2-gpu\`.
+
+---
+
+## Features
+
+### WebView2 GPU Rendering Engine
+- **100% Browser Fidelity** — renders live alert widgets in real Microsoft Edge WebView2 (`ICoreWebView2CompositionController`) so durations, overlays, CSS filters, fonts, and interactive audio behave identically to your browser.
+- **Zero-Copy D3D11 Texture Pipeline** — captures transparent (`RGBA 0,0,0,0`) compositor frames directly into a GPU shared texture matched to Streamlabs' D3D11 adapter via **Windows Graphics Capture**.
+- **Full Transparency & Multi-Source Safe** — uses a safe system `"Static"` host window class cleanly cleaned up across source reload/removal cycles.
+
+### Source Properties
+- **Alert URL** — paste any browser alert link (`https://`, `http://`, `ws://`, `wss://`, or `file://`).
+- **Width / Height** — configurable capture canvas (`128`–`3840` × `128`–`2160`, default `1280 × 720`).
+- **Mute Audio** — native page audio mute/unmute toggle (`ICoreWebView2_8::SetIsMuted`).
+- **Reload Page** — reloads the current alert URL cleanly on demand.
+- **Open Plugin Settings** — opens the global dark-mode Better Alerts settings window directly in the foreground.
+- **Status** — live URL & resolution status readout (query tokens masked).
+
+### Global Plugin Settings
+Persisted locally in `%APPDATA%\slobs-client\alert-backends\webview2-gpu\settings.json` with all performance options **enabled by default**:
+- **Force GPU Hardware Acceleration** (`--ignore-gpu-blocklist`) — enabled by default for hardware compositing.
+- **Disable Background Throttling & Occlusion Sleep** — keeps off-screen alerts running at full frame rate without Chromium timer throttling.
+- **Allow Media & Audio Autoplay Without Click** (`--autoplay-policy=no-user-gesture-required`) — lets alert videos and audio fire automatically.
+- **Extra Chromium / WebView2 Flags** — optional advanced command-line arguments box.
+- **Reset to Defaults**, **Clear Cache**, **Check for Updates**, **Open Data Folder**, **Open GitHub**, and **Support Dev**.
+
+### Self-Healing Streamlabs Integration & Updater
+- **Update-Resilient ASAR Patcher** — on plugin startup, checks `force-local-bundles` and all 5 UI anchors inside `resources/app.asar` and restores them automatically if a Streamlabs Desktop update overwrote UI bundles.
+- **Built-In GitHub Release Updater** — checks [`Kurei1/Better-Alerts`](https://github.com/Kurei1/Better-Alerts/releases) from both **Plugin Settings** and **`BetterAlerts-Setup.exe`**.
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+| :--- | :--- |
+| Core & Host Plugin | Rust (`alert-engine-host.dll`, `alert-engine-core`, `alert-backend-abi`) |
+| Web Rendering | Microsoft Edge WebView2 (`webview2-com`, `ICoreWebView2CompositionController`) |
+| GPU Capture & Output | Direct3D 11, DirectComposition (`ContainerVisual`), Windows Graphics Capture |
+| Streamlabs Integration | Native `libobs` (`obs.dll` FFI), pure-Rust ASAR binary UI patcher |
+| Desktop UI & Installer | Native Win32 Dark UI (DWM dark titlebar, owner-drawn controls, `rc.exe` icon + UAC) |
+| Serialization & Network | `serde` / `serde_json`, `reqwest`, `tokio`, `sha2` |
+
+---
 
 ## Building from Source
 
-Requirements: Rust toolchain (`stable-x86_64-pc-windows-msvc`) with Visual Studio C++ build tools.
+### Prerequisites
+- **Windows 10 / 11 (64-bit)**
+- **Rust toolchain** (`stable-x86_64-pc-windows-msvc`)
+- **Visual Studio Build Tools** (Desktop development with C++ & Windows 10/11 SDK for `rc.exe` / MSVC linker)
+- **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10)
 
+### Steps
 ```powershell
+git clone https://github.com/Kurei1/Better-Alerts.git
+cd Better-Alerts
+
 # Run workspace unit tests
 cargo test --workspace
 
-# Build host DLL, WebView2 GPU backend, and standalone BetterAlerts-Setup.exe in ".\to share\"
+# Build release DLLs + self-contained "to share\BetterAlerts-Setup.exe"
 .\scripts\build-release.ps1
 ```
 
-## License
+---
 
-GPL-2.0-or-later
+## Support
+
+Better Alerts is built and maintained independently. If it helps your stream:
+- Visit the [Support & Project Page](https://kurei.kureiuser.workers.dev/)
+- Support development on [Ko-fi](https://ko-fi.com/kurei1)
+- Star this repository or report issues on [GitHub Issues](https://github.com/Kurei1/Better-Alerts/issues)
+
+---
+
+## License & Credits
+
+Better Alerts is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for details.
+
+- **[obs-studio / obs-studio-node](https://github.com/stream-labs/obs-studio-node)** (`libobs` plugin ABI) — GNU GPLv2+
+- **[windows-rs](https://github.com/microsoft/windows-rs)** & **[webview2-com](https://github.com/wravery/webview2-rs)** — MIT / Apache-2.0
