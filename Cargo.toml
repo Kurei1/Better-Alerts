@@ -20,6 +20,10 @@ license = "GPL-2.0-or-later"
 debug = 0
 incremental = false
 
+[profile.release]
+debug = 0
+strip = "symbols"
+
 [workspace.dependencies]
 alert-backend-abi = { path = "crates/alert-backend-abi" }
 alert-engine-core = { path = "crates/alert-engine-core" }

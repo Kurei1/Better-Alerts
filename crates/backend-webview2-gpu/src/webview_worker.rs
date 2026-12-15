@@ -29,7 +29,11 @@ use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -545,26 +549,47 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
     Ok(())
 }
 
-fn user_data_dir() -> PathBuf {
+fn current_backend_dir() -> PathBuf {
+    let mut hmodule = HMODULE::default();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(run_sta_thread as *const () as *const u16),
+            &mut hmodule,
+        )
+    };
+    if ok.is_ok() && !hmodule.is_invalid() {
+        let mut buf = vec![0u16; 4096];
+        let len = unsafe { GetModuleFileNameW(hmodule, &mut buf) } as usize;
+        if len > 0 && len < buf.len() {
+            let dll_path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            if let Some(parent) = dll_path.parent() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata)
-            .join("slobs-client")
-            .join("alert-backends")
+            .join("better-alerts")
+            .join("streamlabs")
             .join("webview2-gpu")
-            .join("userdata")
     } else {
-        std::env::temp_dir().join("slobs-webview2-userdata")
+        std::env::temp_dir().join("better-alerts-webview2")
     }
 }
 
+fn user_data_dir() -> PathBuf {
+    current_backend_dir().join("userdata")
+}
+
 fn load_browser_args_from_settings() -> String {
-    let settings_path = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("slobs-client")
-        .join("alert-backends")
-        .join("webview2-gpu")
-        .join("settings.json");
+    let backend_dir = current_backend_dir();
+    let parent_settings = backend_dir
+        .parent()
+        .map(|p| p.join("settings.json"))
+        .filter(|p| p.is_file());
+    let settings_path = parent_settings.unwrap_or_else(|| backend_dir.join("settings.json"));
 
     let mut force_gpu = true;
     let mut disable_bg = true;

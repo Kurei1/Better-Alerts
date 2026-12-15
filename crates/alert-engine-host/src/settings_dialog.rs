@@ -2,9 +2,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alert_engine_core::plugin_settings::{
-    check_for_updates, clear_webview2_cache, data_dir_path, load_global_settings,
-    reset_global_settings, save_global_settings, GlobalPluginSettings, UpdateCheckResult,
-    GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
+    app_root_dir, check_for_updates, clear_webview2_cache_for, load_global_settings_for,
+    reset_global_settings_for, save_global_settings_for, GlobalPluginSettings, HostApp,
+    UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -92,6 +92,7 @@ enum StatusTone {
 }
 
 struct DialogState {
+    host_app: HostApp,
     settings: GlobalPluginSettings,
     status_text: String,
     status_tone: StatusTone,
@@ -105,10 +106,11 @@ struct DialogState {
 }
 
 impl DialogState {
-    fn new(hicon: HICON) -> Self {
+    fn new(host_app: HostApp, hicon: HICON) -> Self {
         Self {
-            settings: load_global_settings(),
-            status_text: "Ready — all hardware acceleration defaults active.".into(),
+            host_app,
+            settings: load_global_settings_for(host_app),
+            status_text: format!("Ready — {} settings loaded cleanly.", host_app.display_name()),
             status_tone: StatusTone::Info,
             hicon,
             font_title: make_font(20, FW_BOLD.0 as i32),
@@ -192,7 +194,7 @@ fn bring_window_to_front(hwnd: HWND) {
     }
 }
 
-pub fn open_settings_dialog() {
+pub fn open_settings_dialog(host_app: HostApp) {
     if DIALOG_OPEN.swap(true, Ordering::AcqRel) {
         let existing = DIALOG_HWND.load(Ordering::Acquire);
         if existing != 0 {
@@ -201,8 +203,8 @@ pub fn open_settings_dialog() {
         return;
     }
 
-    std::thread::spawn(|| {
-        run_dialog_loop();
+    std::thread::spawn(move || {
+        run_dialog_loop(host_app);
         DIALOG_HWND.store(0, Ordering::Release);
         DIALOG_OPEN.store(false, Ordering::Release);
     });
@@ -264,14 +266,14 @@ fn create_embedded_icon() -> HICON {
     }
 }
 
-fn run_dialog_loop() {
+fn run_dialog_loop(host_app: HostApp) {
     let class_name = w!("BetterAlertsPluginSettingsDarkWnd");
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
             return;
         };
         let hinst: HINSTANCE = hmod.into();
-        let state = Box::new(DialogState::new(create_embedded_icon()));
+        let state = Box::new(DialogState::new(host_app, create_embedded_icon()));
         let bg_brush = state.bg_brush;
         let state_ptr = Box::into_raw(state);
 
@@ -299,7 +301,10 @@ fn run_dialog_loop() {
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sx - w) / 2).max(0);
         let y = ((sy - h) / 2).max(0);
-        let title = to_wide(&format!("{PLUGIN_NAME} v{PLUGIN_VERSION} — Plugin Settings"));
+        let title = to_wide(&format!(
+            "{PLUGIN_NAME} v{PLUGIN_VERSION} — {} Settings",
+            host_app.display_name()
+        ));
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -746,7 +751,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 );
                 draw_text_rect(
                     hdc,
-                    &format!("Edge WebView2 GPU  •  {GITHUB_REPO}"),
+                    &format!("{}  •  {GITHUB_REPO}", state.host_app.display_name()),
                     RECT { left: 66, top: 41, right: 366, bottom: 60 },
                     state.font_small,
                     COL_MUTED,
@@ -790,7 +795,10 @@ unsafe extern "system" fn dialog_wnd_proc(
                 // Status & Restart Note Footer
                 draw_text_rect(
                     hdc,
-                    "Flag changes apply after restarting Streamlabs Desktop.",
+                    &format!(
+                        "Flag changes apply after restarting {}.",
+                        state.host_app.display_name()
+                    ),
                     RECT { left: 22, top: 414, right: 504, bottom: 430 },
                     state.font_small,
                     COL_MUTED,
@@ -889,17 +897,17 @@ unsafe extern "system" fn dialog_wnd_proc(
                 IDC_BTN_SAVE => {
                     state.settings.extra_browser_args =
                         get_ctrl_text(hwnd, IDC_EXTRA_ARGS).trim().to_string();
-                    match save_global_settings(&state.settings) {
+                    match save_global_settings_for(state.host_app, &state.settings) {
                         Ok(()) => set_status(
                             hwnd,
                             state,
-                            "Settings saved cleanly.".into(),
+                            format!("{} settings saved cleanly.", state.host_app.display_name()),
                             StatusTone::Success,
                         ),
                         Err(e) => set_status(hwnd, state, e, StatusTone::Error),
                     }
                 }
-                IDC_BTN_RESET => match reset_global_settings() {
+                IDC_BTN_RESET => match reset_global_settings_for(state.host_app) {
                     Ok(defaults) => {
                         state.settings = defaults;
                         set_ctrl_text(hwnd, IDC_EXTRA_ARGS, &state.settings.extra_browser_args);
@@ -911,17 +919,23 @@ unsafe extern "system" fn dialog_wnd_proc(
                         set_status(
                             hwnd,
                             state,
-                            "All settings reset to recommended defaults.".into(),
+                            format!(
+                                "{} settings reset to recommended defaults.",
+                                state.host_app.display_name()
+                            ),
                             StatusTone::Success,
                         );
                     }
                     Err(e) => set_status(hwnd, state, e, StatusTone::Error),
                 },
-                IDC_BTN_CLEAR_CACHE => match clear_webview2_cache() {
+                IDC_BTN_CLEAR_CACHE => match clear_webview2_cache_for(state.host_app) {
                     Ok(count) => set_status(
                         hwnd,
                         state,
-                        format!("Cleared {count} cache entries."),
+                        format!(
+                            "Cleared {count} {} cache entries.",
+                            state.host_app.display_name()
+                        ),
                         StatusTone::Success,
                     ),
                     Err(e) => set_status(hwnd, state, e, StatusTone::Error),
@@ -950,7 +964,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                     });
                 }
                 IDC_BTN_OPEN_DIR => {
-                    let dir = data_dir_path();
+                    let dir = app_root_dir(state.host_app);
                     let _ = std::fs::create_dir_all(&dir);
                     open_url_or_path(&dir.to_string_lossy());
                 }

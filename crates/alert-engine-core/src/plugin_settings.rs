@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -80,20 +80,134 @@ pub enum UpdateCheckResult {
     Error(String),
 }
 
+/// Target streaming host application for Better Alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostApp {
+    Streamlabs,
+    Obs,
+}
+
+impl HostApp {
+    pub fn id(self) -> &'static str {
+        match self {
+            HostApp::Streamlabs => "streamlabs",
+            HostApp::Obs => "obs",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            HostApp::Streamlabs => "Streamlabs Desktop",
+            HostApp::Obs => "OBS Studio",
+        }
+    }
+
+    /// Detects whether `alert-engine-host.dll` was loaded by Streamlabs Desktop or OBS Studio.
+    pub fn detect_from_dll_path(dll_path: &Path) -> Self {
+        if crate::slobs_ui_patcher::find_streamlabs_root(dll_path).is_some() {
+            return HostApp::Streamlabs;
+        }
+        let lower = dll_path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("streamlabs") || lower.contains("obs-studio-node") {
+            HostApp::Streamlabs
+        } else {
+            HostApp::Obs
+        }
+    }
+}
+
+/// Persisted installer preferences so `BetterAlerts-Setup.exe` remembers the last selected target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetupStatePref {
+    pub last_mode: Option<HostApp>,
+    pub streamlabs_dir: Option<String>,
+    pub obs_dir: Option<String>,
+}
+
+/// Smart initial mode rule:
+/// - Installed only in Streamlabs -> Streamlabs
+/// - Installed only in OBS -> OBS
+/// - Installed in both -> last selected mode (defaults to Streamlabs)
+/// - Installed in neither -> Streamlabs
+pub fn choose_initial_host_app(
+    slobs_installed: bool,
+    obs_installed: bool,
+    last_mode: Option<HostApp>,
+) -> HostApp {
+    match (slobs_installed, obs_installed) {
+        (true, false) => HostApp::Streamlabs,
+        (false, true) => HostApp::Obs,
+        (true, true) => last_mode.unwrap_or(HostApp::Streamlabs),
+        (false, false) => HostApp::Streamlabs,
+    }
+}
+
+pub fn better_alerts_root_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("better-alerts")
+    } else {
+        std::env::temp_dir().join("better-alerts")
+    }
+}
+
+pub fn app_root_dir(app: HostApp) -> PathBuf {
+    better_alerts_root_dir().join(app.id())
+}
+
+pub fn backend_dir_path_for(app: HostApp) -> PathBuf {
+    app_root_dir(app).join("webview2-gpu")
+}
+
+pub fn userdata_dir_path_for(app: HostApp) -> PathBuf {
+    backend_dir_path_for(app).join("userdata")
+}
+
+pub fn settings_file_path_for(app: HostApp) -> PathBuf {
+    app_root_dir(app).join("settings.json")
+}
+
+pub fn setup_state_file_path() -> PathBuf {
+    better_alerts_root_dir().join("setup-state.json")
+}
+
+pub fn load_setup_state() -> SetupStatePref {
+    match fs::read_to_string(setup_state_file_path()) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => SetupStatePref::default(),
+    }
+}
+
+pub fn save_setup_state(pref: &SetupStatePref) -> Result<(), String> {
+    let path = setup_state_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(pref)
+        .map_err(|e| format!("Failed serializing setup state: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
 pub fn data_dir_path() -> PathBuf {
-    crate::backend_loader::backends_root_dir().join("webview2-gpu")
+    backend_dir_path_for(HostApp::Streamlabs)
 }
 
 pub fn userdata_dir_path() -> PathBuf {
-    data_dir_path().join("userdata")
+    userdata_dir_path_for(HostApp::Streamlabs)
 }
 
 pub fn settings_file_path() -> PathBuf {
-    data_dir_path().join("settings.json")
+    settings_file_path_for(HostApp::Streamlabs)
+}
+
+pub fn load_global_settings_for(app: HostApp) -> GlobalPluginSettings {
+    load_global_settings_from(&settings_file_path_for(app))
 }
 
 pub fn load_global_settings() -> GlobalPluginSettings {
-    load_global_settings_from(&settings_file_path())
+    load_global_settings_for(HostApp::Streamlabs)
 }
 
 pub fn load_global_settings_from(path: &PathBuf) -> GlobalPluginSettings {
@@ -103,8 +217,15 @@ pub fn load_global_settings_from(path: &PathBuf) -> GlobalPluginSettings {
     }
 }
 
+pub fn save_global_settings_for(
+    app: HostApp,
+    settings: &GlobalPluginSettings,
+) -> Result<(), String> {
+    save_global_settings_to(&settings_file_path_for(app), settings)
+}
+
 pub fn save_global_settings(settings: &GlobalPluginSettings) -> Result<(), String> {
-    save_global_settings_to(&settings_file_path(), settings)
+    save_global_settings_for(HostApp::Streamlabs, settings)
 }
 
 pub fn save_global_settings_to(
@@ -120,15 +241,24 @@ pub fn save_global_settings_to(
     fs::write(path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
-pub fn reset_global_settings() -> Result<GlobalPluginSettings, String> {
+pub fn reset_global_settings_for(app: HostApp) -> Result<GlobalPluginSettings, String> {
     let defaults = GlobalPluginSettings::default();
-    save_global_settings(&defaults)?;
+    save_global_settings_for(app, &defaults)?;
     Ok(defaults)
+}
+
+pub fn reset_global_settings() -> Result<GlobalPluginSettings, String> {
+    reset_global_settings_for(HostApp::Streamlabs)
+}
+
+/// Deletes WebView2 cache/userdata folders for `app` when unlocked.
+pub fn clear_webview2_cache_for(app: HostApp) -> Result<usize, String> {
+    clear_webview2_cache_at(&userdata_dir_path_for(app))
 }
 
 /// Deletes WebView2 cache/userdata folders under `userdata_dir_path()` when unlocked.
 pub fn clear_webview2_cache() -> Result<usize, String> {
-    clear_webview2_cache_at(&userdata_dir_path())
+    clear_webview2_cache_for(HostApp::Streamlabs)
 }
 
 pub fn clear_webview2_cache_at(dir: &PathBuf) -> Result<usize, String> {
@@ -154,7 +284,7 @@ pub fn clear_webview2_cache_at(dir: &PathBuf) -> Result<usize, String> {
     }
     if locked > 0 && removed == 0 {
         return Err(
-            "Cache files are in use by WebView2; close or restart Streamlabs first.".into(),
+            "Cache files are in use by WebView2; close or restart the streaming app first.".into(),
         );
     }
     Ok(removed)
@@ -295,5 +425,35 @@ mod tests {
         assert!(is_version_newer("1.0.0", "0.9.9"));
         assert!(!is_version_newer("v0.1.0", "0.1.0"));
         assert!(!is_version_newer("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn smart_initial_mode_selection_and_per_app_paths() {
+        assert_eq!(choose_initial_host_app(true, false, None), HostApp::Streamlabs);
+        assert_eq!(choose_initial_host_app(true, false, Some(HostApp::Obs)), HostApp::Streamlabs);
+        assert_eq!(choose_initial_host_app(false, true, None), HostApp::Obs);
+        assert_eq!(choose_initial_host_app(false, true, Some(HostApp::Streamlabs)), HostApp::Obs);
+        assert_eq!(choose_initial_host_app(true, true, None), HostApp::Streamlabs);
+        assert_eq!(choose_initial_host_app(true, true, Some(HostApp::Obs)), HostApp::Obs);
+        assert_eq!(choose_initial_host_app(false, false, Some(HostApp::Obs)), HostApp::Streamlabs);
+
+        assert_eq!(
+            HostApp::detect_from_dll_path(Path::new(
+                r"C:\Program Files\Streamlabs OBS\resources\app.asar.unpacked\node_modules\obs-studio-node\obs-plugins\64bit\alert-engine-host.dll"
+            )),
+            HostApp::Streamlabs
+        );
+        assert_eq!(
+            HostApp::detect_from_dll_path(Path::new(
+                r"C:\Program Files\obs-studio\obs-plugins\64bit\alert-engine-host.dll"
+            )),
+            HostApp::Obs
+        );
+
+        let slobs_cfg = settings_file_path_for(HostApp::Streamlabs);
+        let obs_cfg = settings_file_path_for(HostApp::Obs);
+        assert_ne!(slobs_cfg, obs_cfg);
+        assert!(slobs_cfg.to_string_lossy().contains("streamlabs"));
+        assert!(obs_cfg.to_string_lossy().contains("obs"));
     }
 }

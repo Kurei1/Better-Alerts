@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use alert_backend_abi::ALERT_OK;
 use alert_engine_core::backend_loader::{backends_root_dir, LoadedBackend};
+use alert_engine_core::plugin_settings::{backend_dir_path_for, HostApp};
 use alert_engine_core::slobs_ui_patcher::{ensure_streamlabs_ui_patched, PatchStatus};
 use obs_ffi::{
     gs_draw_sprite, gs_effect_get_param_by_name, gs_effect_loop, gs_effect_set_texture,
@@ -408,12 +409,26 @@ fn current_module_dll_path() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
+pub fn detected_host_app() -> HostApp {
+    current_module_dll_path()
+        .map(|p| HostApp::detect_from_dll_path(&p))
+        .unwrap_or(HostApp::Streamlabs)
+}
+
 fn resolve_webview2_backend_dll() -> Option<PathBuf> {
-    let appdata_candidate = backends_root_dir()
-        .join("webview2-gpu")
-        .join("backend_webview2_gpu.dll");
-    if appdata_candidate.is_file() {
-        return Some(appdata_candidate);
+    let host_app = detected_host_app();
+    let per_app_candidate = backend_dir_path_for(host_app).join("backend_webview2_gpu.dll");
+    if per_app_candidate.is_file() {
+        return Some(per_app_candidate);
+    }
+
+    if host_app == HostApp::Streamlabs {
+        let legacy_candidate = backends_root_dir()
+            .join("webview2-gpu")
+            .join("backend_webview2_gpu.dll");
+        if legacy_candidate.is_file() {
+            return Some(legacy_candidate);
+        }
     }
 
     if let Some(mod_dir) = current_module_dll_path().and_then(|p| p.parent().map(PathBuf::from)) {
@@ -587,24 +602,26 @@ pub extern "C" fn obs_module_load() -> bool {
     alert_engine_core::set_logger(obs_log);
 
     if let Some(dll_path) = current_module_dll_path() {
-        std::thread::spawn(move || match ensure_streamlabs_ui_patched(&dll_path) {
-            Ok(PatchStatus::AlreadyPatched) => {
-                obs_log(LOG_INFO, "Streamlabs UI hooks verified (already patched).");
-            }
-            Ok(PatchStatus::Patched) => {
-                obs_log(
-                    LOG_INFO,
-                    "Restored Streamlabs UI hooks (force-local-bundles / app.asar); restart Streamlabs if the new source is missing from Add Source.",
-                );
-            }
-            Ok(PatchStatus::NotStreamlabs) => {}
-            Err(err) => {
-                obs_log(
-                    LOG_WARNING,
-                    &format!("Streamlabs UI auto-patch check could not complete: {err}"),
-                );
-            }
-        });
+        if HostApp::detect_from_dll_path(&dll_path) == HostApp::Streamlabs {
+            std::thread::spawn(move || match ensure_streamlabs_ui_patched(&dll_path) {
+                Ok(PatchStatus::AlreadyPatched) => {
+                    obs_log(LOG_INFO, "Streamlabs UI hooks verified (already patched).");
+                }
+                Ok(PatchStatus::Patched) => {
+                    obs_log(
+                        LOG_INFO,
+                        "Restored Streamlabs UI hooks (force-local-bundles / app.asar); restart Streamlabs if the new source is missing from Add Source.",
+                    );
+                }
+                Ok(PatchStatus::NotStreamlabs) => {}
+                Err(err) => {
+                    obs_log(
+                        LOG_WARNING,
+                        &format!("Streamlabs UI auto-patch check could not complete: {err}"),
+                    );
+                }
+            });
+        }
     }
 
     let info = ObsSourceInfo {

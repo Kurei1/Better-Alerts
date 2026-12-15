@@ -113,7 +113,7 @@ unsafe extern "C" fn on_btn_plugin_settings(
     _property: *mut ObsProperty,
     _data: *mut c_void,
 ) -> bool {
-    crate::settings_dialog::open_settings_dialog();
+    crate::settings_dialog::open_settings_dialog(crate::detected_host_app());
     false
 }
 

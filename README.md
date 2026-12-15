@@ -9,7 +9,7 @@
 
 # Better Alerts
 
-**Hardware-Accelerated Edge WebView2 GPU Alert Source for Streamlabs Desktop**
+**Hardware-Accelerated Edge WebView2 GPU Alert Source for Streamlabs Desktop & OBS Studio**
 
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20(64--bit)-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Kurei1/Better-Alerts/releases)
 [![Rust](https://img.shields.io/badge/Rust-WebView2%20GPU-DEA584?style=for-the-badge&logo=rust&logoColor=black)](https://www.rust-lang.org)
@@ -27,7 +27,7 @@
 
 ## Overview
 
-**Better Alerts** is a free, open-source native `libobs` source plugin for **Streamlabs Desktop** (`obs-studio-node`), built for streamers who want 100% browser-identical stream alerts without sluggish Chromium Embedded Framework (CEF) browser-source overhead.
+**Better Alerts** is a free, open-source native `libobs` source plugin for **Streamlabs Desktop** (`obs-studio-node`) and **OBS Studio**, built for streamers who want 100% browser-identical stream alerts without sluggish Chromium Embedded Framework (CEF) browser-source overhead.
 
 Everything renders locally on your GPU via **Microsoft Edge WebView2** + **DirectComposition** and is captured zero-copy through **Windows Graphics Capture** straight into a **Direct3D 11 shared texture** (`OBS_EFFECT_PREMULTIPLIED_ALPHA`) — preserving every animation timing, custom font, sound effect, shader, transparency mask, and dashboard rule (TikFinity, StreamElements, Streamlabs, custom HTML5/WebM) exactly as it plays in a real browser.
 
@@ -38,12 +38,12 @@ Everything renders locally on your GPU via **Microsoft Edge WebView2** + **Direc
 ### 1-Click Installer (Recommended)
 1. Download the latest **`BetterAlerts-Setup.exe`** from [GitHub Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
 2. Double-click **`BetterAlerts-Setup.exe`** (accept the Windows Administrator UAC prompt).
-3. Verify your auto-detected **Streamlabs Desktop** folder (or click **Browse...**) and check **Environment Status**.
+3. Choose **Streamlabs Desktop** or **OBS Studio** at the top (smartly remembers your installed/last-used target) and verify the auto-detected folder.
 4. Click **Install / Repair**.
-5. Open Streamlabs Desktop → **Add Source (+)** → **Better Alerts**.
+5. Open Streamlabs Desktop or OBS Studio → **Add Source (+)** → **Better Alerts**.
 
 ### Clean Uninstall
-Open **`BetterAlerts-Setup.exe`** and click **Uninstall** — it automatically closes Streamlabs Desktop if running, restores your original `resources/app.asar` from `app.asar.bak`, removes `force-local-bundles`, deletes `alert-engine-host.dll`, and cleans up `%APPDATA%\slobs-client\alert-backends\webview2-gpu\`.
+Open **`BetterAlerts-Setup.exe`**, select the target app (**Streamlabs Desktop** or **OBS Studio**), and click **Uninstall** — it cleanly removes only that target's plugin DLL and data folder (and for Streamlabs Desktop, restores your original `resources/app.asar` from `app.asar.bak` and removes `force-local-bundles`).
 
 ---
 
@@ -63,7 +63,7 @@ Open **`BetterAlerts-Setup.exe`** and click **Uninstall** — it automatically c
 - **Status** — live URL & resolution status readout (query tokens masked).
 
 ### Global Plugin Settings
-Persisted locally in `%APPDATA%\slobs-client\alert-backends\webview2-gpu\settings.json` with all performance options **enabled by default**:
+Persisted separately per app so Streamlabs and OBS never mix settings or caches (`%APPDATA%\better-alerts\streamlabs\settings.json` and `%APPDATA%\better-alerts\obs\settings.json`), with all performance options **enabled by default**:
 - **Force GPU Hardware Acceleration** (`--ignore-gpu-blocklist`) — enabled by default for hardware compositing.
 - **Disable Background Throttling & Occlusion Sleep** — keeps off-screen alerts running at full frame rate without Chromium timer throttling.
 - **Allow Media & Audio Autoplay Without Click** (`--autoplay-policy=no-user-gesture-required`) — lets alert videos and audio fire automatically.
@@ -83,7 +83,7 @@ Persisted locally in `%APPDATA%\slobs-client\alert-backends\webview2-gpu\setting
 | Core & Host Plugin | Rust (`alert-engine-host.dll`, `alert-engine-core`, `alert-backend-abi`) |
 | Web Rendering | Microsoft Edge WebView2 (`webview2-com`, `ICoreWebView2CompositionController`) |
 | GPU Capture & Output | Direct3D 11, DirectComposition (`ContainerVisual`), Windows Graphics Capture |
-| Streamlabs Integration | Native `libobs` (`obs.dll` FFI), pure-Rust ASAR binary UI patcher |
+| App Integration | Native `libobs` (`obs.dll` FFI), auto OBS Studio support & Streamlabs ASAR UI patcher |
 | Desktop UI & Installer | Native Win32 Dark UI (DWM dark titlebar, owner-drawn controls, `rc.exe` icon + UAC) |
 | Serialization & Network | `serde` / `serde_json`, `reqwest`, `tokio`, `sha2` |
 
