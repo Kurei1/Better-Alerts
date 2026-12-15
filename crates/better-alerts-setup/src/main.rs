@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::borrow::Cow;
+use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,8 +14,21 @@ use alert_engine_core::slobs_ui_patcher::{
     ensure_streamlabs_ui_patched, restore_streamlabs_ui, PatchStatus,
 };
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, MAX_PATH, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, MAX_PATH, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
+    NULL_BRUSH, OUT_TT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
@@ -30,23 +44,27 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Controls::WC_STATICW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
     BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
-    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, UnregisterClassW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, HMENU, IDC_ARROW, IDYES, MESSAGEBOX_RESULT,
-    MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, DrawIconEx, GetClientRect, GetDlgItem, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BS_OWNERDRAW, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDYES, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY,
+    WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
 
 #[cfg(feature = "embed-payload")]
 const HOST_DLL_BYTES: &[u8] = include_bytes!("../../../target/release/alert_engine_host.dll");
@@ -58,12 +76,201 @@ const WM_APP_UPDATE_RESULT: u32 = WM_APP + 30;
 
 const IDC_PATH_EDIT: i32 = 101;
 const IDC_BTN_BROWSE: i32 = 102;
-const IDC_INFO_BOX: i32 = 103;
 const IDC_BTN_INSTALL: i32 = 201;
 const IDC_BTN_UNINSTALL: i32 = 202;
 const IDC_BTN_UPDATE: i32 = 203;
 const IDC_BTN_GITHUB: i32 = 204;
-const IDC_STATUS_LABEL: i32 = 301;
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+const COL_BG: COLORREF = rgb(9, 22, 29);
+const COL_CARD: COLORREF = rgb(17, 32, 42);
+const COL_CARD_BORDER: COLORREF = rgb(31, 52, 66);
+const COL_INPUT_BG: COLORREF = rgb(11, 23, 32);
+const COL_INPUT_BORDER: COLORREF = rgb(41, 72, 90);
+const COL_MINT: COLORREF = rgb(128, 245, 210);
+const COL_MINT_DARK: COLORREF = rgb(100, 215, 180);
+const COL_MINT_TEXT: COLORREF = rgb(9, 22, 29);
+const COL_BTN_BG: COLORREF = rgb(26, 45, 57);
+const COL_BTN_PRESSED: COLORREF = rgb(36, 61, 77);
+const COL_BTN_BORDER: COLORREF = rgb(45, 76, 94);
+const COL_DANGER_BG: COLORREF = rgb(62, 24, 34);
+const COL_DANGER_PRESSED: COLORREF = rgb(88, 32, 47);
+const COL_DANGER_BORDER: COLORREF = rgb(148, 56, 76);
+const COL_DANGER_TEXT: COLORREF = rgb(255, 198, 210);
+const COL_AMBER: COLORREF = rgb(250, 204, 21);
+const COL_ROSE: COLORREF = rgb(251, 113, 133);
+const COL_TEXT: COLORREF = rgb(235, 244, 249);
+const COL_MUTED: COLORREF = rgb(143, 167, 181);
+
+#[derive(Clone, Copy)]
+enum DotColor {
+    Mint,
+    Amber,
+    Rose,
+    Muted,
+}
+
+impl DotColor {
+    fn colorref(self) -> COLORREF {
+        match self {
+            DotColor::Mint => COL_MINT,
+            DotColor::Amber => COL_AMBER,
+            DotColor::Rose => COL_ROSE,
+            DotColor::Muted => COL_MUTED,
+        }
+    }
+}
+
+struct StatusRow {
+    label: &'static str,
+    value: String,
+    dot: DotColor,
+}
+
+struct SetupState {
+    initial_path: String,
+    rows: Vec<StatusRow>,
+    footer_text: String,
+    footer_tone: DotColor,
+    hicon: HICON,
+    font_title: HFONT,
+    font_bold: HFONT,
+    font_body: HFONT,
+    font_small: HFONT,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
+}
+
+impl SetupState {
+    fn new(hicon: HICON, initial_path: String) -> Self {
+        let mut s = Self {
+            initial_path,
+            rows: Vec::new(),
+            footer_text: format!("Ready  •  GitHub: {GITHUB_REPO}"),
+            footer_tone: DotColor::Muted,
+            hicon,
+            font_title: make_font(20, FW_BOLD.0 as i32),
+            font_bold: make_font(14, FW_SEMIBOLD.0 as i32),
+            font_body: make_font(14, FW_NORMAL.0 as i32),
+            font_small: make_font(12, FW_NORMAL.0 as i32),
+            bg_brush: unsafe { CreateSolidBrush(COL_BG) },
+            edit_brush: unsafe { CreateSolidBrush(COL_INPUT_BG) },
+        };
+        s.refresh_rows(&s.initial_path.clone());
+        s
+    }
+
+    fn refresh_rows(&mut self, slobs_str: &str) {
+        let slobs_path = PathBuf::from(slobs_str.trim());
+        let valid_slobs = is_valid_slobs_dir(&slobs_path);
+        let host_installed = valid_slobs && host_plugin_path(&slobs_path).is_file();
+        let force_flag = valid_slobs && slobs_path.join("force-local-bundles").is_file();
+        let backup_exists = valid_slobs
+            && slobs_path
+                .join("resources")
+                .join("app.asar.bak")
+                .is_file();
+
+        let wv2_dir = backends_root_dir().join("webview2-gpu");
+        let wv2_installed = wv2_dir.join("backend_webview2_gpu.dll").is_file();
+        let wv2_runtime = detect_webview2_version();
+        let running = find_running_streamlabs_pids().len();
+
+        self.rows = vec![
+            StatusRow {
+                label: "Streamlabs Folder",
+                value: if valid_slobs {
+                    "Valid installation detected".into()
+                } else {
+                    "Not found — click Browse...".into()
+                },
+                dot: if valid_slobs { DotColor::Mint } else { DotColor::Rose },
+            },
+            StatusRow {
+                label: "Host Plugin DLL",
+                value: if host_installed { "Installed" } else { "Not installed" }.into(),
+                dot: if host_installed { DotColor::Mint } else { DotColor::Muted },
+            },
+            StatusRow {
+                label: "WebView2 Backend",
+                value: if wv2_installed { "Installed" } else { "Not installed" }.into(),
+                dot: if wv2_installed { DotColor::Mint } else { DotColor::Muted },
+            },
+            StatusRow {
+                label: "Streamlabs UI Hook",
+                value: if force_flag && backup_exists {
+                    "Patched (clean backup saved)".into()
+                } else if force_flag {
+                    "Marker present".into()
+                } else {
+                    "Not patched yet".into()
+                },
+                dot: if force_flag { DotColor::Mint } else { DotColor::Muted },
+            },
+            StatusRow {
+                label: "Edge WebView2 Runtime",
+                value: match wv2_runtime {
+                    Some(ref v) => format!("Installed (v{v})"),
+                    None => "Missing (required)".into(),
+                },
+                dot: if wv2_runtime.is_some() { DotColor::Mint } else { DotColor::Rose },
+            },
+            StatusRow {
+                label: "Streamlabs Processes",
+                value: if running == 0 {
+                    "Closed — ready to modify".into()
+                } else {
+                    format!("{running} process(es) running")
+                },
+                dot: if running == 0 { DotColor::Mint } else { DotColor::Amber },
+            },
+        ];
+    }
+}
+
+impl Drop for SetupState {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [self.font_title, self.font_bold, self.font_body, self.font_small] {
+                if !f.is_invalid() {
+                    let _ = DeleteObject(f);
+                }
+            }
+            for b in [self.bg_brush, self.edit_brush] {
+                if !b.is_invalid() {
+                    let _ = DeleteObject(b);
+                }
+            }
+            if !self.hicon.is_invalid() {
+                let _ = DestroyIcon(self.hicon);
+            }
+        }
+    }
+}
+
+fn make_font(height_px: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -height_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
 
 fn main() {
     unsafe {
@@ -122,7 +329,7 @@ fn open_url(url: &str) {
     }
 }
 
-fn msg_box(hwnd: HWND, title: &str, text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+fn msg_box(hwnd: HWND, title: &str, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let w_title = to_wide(title);
     let w_text = to_wide(text);
     unsafe { MessageBoxW(hwnd, PCWSTR(w_text.as_ptr()), PCWSTR(w_title.as_ptr()), flags) }
@@ -140,23 +347,13 @@ fn host_plugin_path(slobs_root: &Path) -> PathBuf {
 }
 
 fn is_valid_slobs_dir(dir: &Path) -> bool {
-    dir.join("resources").join("app.asar").is_file()
-        || dir.join("Streamlabs OBS.exe").is_file()
+    dir.join("resources").join("app.asar").is_file() || dir.join("Streamlabs OBS.exe").is_file()
 }
 
 fn reg_read_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let w_sub = to_wide(subkey);
     let mut hkey = HKEY::default();
-    let status = unsafe {
-        RegOpenKeyExW(
-            root,
-            PCWSTR(w_sub.as_ptr()),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if status.is_err() {
+    if unsafe { RegOpenKeyExW(root, PCWSTR(w_sub.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
         return None;
     }
 
@@ -174,7 +371,9 @@ fn reg_read_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
         )
     };
     if q1.is_err() || size < 2 {
-        unsafe { let _ = RegCloseKey(hkey); }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
         return None;
     }
 
@@ -189,7 +388,9 @@ fn reg_read_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
             Some(&mut size),
         )
     };
-    unsafe { let _ = RegCloseKey(hkey); }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
     if q2.is_err() {
         return None;
     }
@@ -246,7 +447,9 @@ fn find_slobs_in_uninstall_reg(root: HKEY, parent_subkey: &str) -> Option<PathBu
         }
     }
 
-    unsafe { let _ = RegCloseKey(hkey); }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
     found
 }
 
@@ -340,8 +543,8 @@ fn find_running_streamlabs_pids() -> Vec<u32> {
                         )
                         .is_ok()
                         {
-                            let path_str =
-                                String::from_utf16_lossy(&pbuf[..plen as usize]).to_ascii_lowercase();
+                            let path_str = String::from_utf16_lossy(&pbuf[..plen as usize])
+                                .to_ascii_lowercase();
                             if path_str.contains("streamlabs") {
                                 pids.push(pe.th32ProcessID);
                             }
@@ -434,57 +637,6 @@ fn browse_folder(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-fn refresh_status_box(hwnd: HWND) {
-    let slobs_text = get_ctrl_text(hwnd, IDC_PATH_EDIT);
-    let slobs_path = PathBuf::from(slobs_text.trim());
-    let valid_slobs = is_valid_slobs_dir(&slobs_path);
-    let host_installed = valid_slobs && host_plugin_path(&slobs_path).is_file();
-    let force_flag = valid_slobs && slobs_path.join("force-local-bundles").is_file();
-    let backup_exists = valid_slobs
-        && slobs_path
-            .join("resources")
-            .join("app.asar.bak")
-            .is_file();
-
-    let wv2_dir = backends_root_dir().join("webview2-gpu");
-    let wv2_installed = wv2_dir.join("backend_webview2_gpu.dll").is_file();
-    let wv2_runtime = detect_webview2_version()
-        .map(|v| format!("Installed (v{v})"))
-        .unwrap_or_else(|| "NOT FOUND (WebView2 Runtime required)".into());
-
-    let running_count = find_running_streamlabs_pids().len();
-
-    let summary = format!(
-        "Streamlabs Folder: {}\r\n\
-         Host Plugin DLL:   {}\r\n\
-         WebView2 Backend:  {}\r\n\
-         UI Hook Marker:    {}\r\n\
-         Edge WebView2:     {}\r\n\
-         Running Processes: {}",
-        if valid_slobs {
-            "Detected & valid"
-        } else {
-            "Not found (use Browse... to select Streamlabs OBS)"
-        },
-        if host_installed { "Installed" } else { "Not installed" },
-        if wv2_installed { "Installed" } else { "Not installed" },
-        if force_flag && backup_exists {
-            "Patched (backup preserved)"
-        } else if force_flag {
-            "Marker present"
-        } else {
-            "Not patched"
-        },
-        wv2_runtime,
-        if running_count == 0 {
-            "Streamlabs closed".into()
-        } else {
-            format!("{running_count} Streamlabs process(es) active")
-        },
-    );
-    set_ctrl_text(hwnd, IDC_INFO_BOX, &summary);
-}
-
 fn perform_install(hwnd: HWND) -> Result<String, String> {
     let slobs_dir = PathBuf::from(get_ctrl_text(hwnd, IDC_PATH_EDIT).trim());
     if !is_valid_slobs_dir(&slobs_dir) {
@@ -575,35 +727,59 @@ fn perform_uninstall(hwnd: HWND) -> Result<String, String> {
     ))
 }
 
+fn create_embedded_icon() -> HICON {
+    unsafe {
+        CreateIconFromResourceEx(
+            ICON_PNG_BYTES,
+            true,
+            0x0003_0000,
+            64,
+            64,
+            LR_DEFAULTCOLOR,
+        )
+        .unwrap_or_default()
+    }
+}
+
 fn run_setup_window() {
-    let class_name = w!("BetterAlertsSetupWindow");
+    let class_name = w!("BetterAlertsSetupDarkWindow");
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
             return;
         };
         let hinst: HINSTANCE = hmod.into();
+        let initial_path = detect_streamlabs_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| r"C:\Program Files\Streamlabs OBS".to_string());
+        let state = Box::new(SetupState::new(create_embedded_icon(), initial_path));
+        let bg_brush = state.bg_brush;
+        let state_ptr = Box::into_raw(state);
+
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(setup_wnd_proc),
             hInstance: hinst,
+            hIcon: (*state_ptr).hicon,
+            hIconSm: (*state_ptr).hicon,
             hCursor: cursor,
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 as usize + 1) as *mut _),
+            hbrBackground: bg_brush,
             lpszClassName: class_name,
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 {
+            drop(Box::from_raw(state_ptr));
             return;
         }
 
-        let w = 560;
-        let h = 415;
+        let w = 580;
+        let h = 472;
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sx - w) / 2).max(0);
         let y = ((sy - h) / 2).max(0);
-        let title = to_wide(&format!("{PLUGIN_NAME} v{PLUGIN_VERSION} - Setup"));
+        let title = to_wide(&format!("{PLUGIN_NAME} v{PLUGIN_VERSION} — Setup"));
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -617,11 +793,41 @@ fn run_setup_window() {
             None,
             None,
             hinst,
-            None,
+            Some(state_ptr.cast()),
         ) else {
+            drop(Box::from_raw(state_ptr));
             let _ = UnregisterClassW(class_name, hinst);
             return;
         };
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        if !(*state_ptr).hicon.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM((*state_ptr).hicon.0 as isize),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM((*state_ptr).hicon.0 as isize),
+            );
+        }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
 
@@ -646,7 +852,7 @@ unsafe fn add_ctrl(
     w: i32,
     h: i32,
     id: i32,
-    font_lp: LPARAM,
+    font: HFONT,
 ) {
     let wtext = to_wide(text);
     if let Ok(ctrl) = CreateWindowExW(
@@ -663,8 +869,98 @@ unsafe fn add_ctrl(
         hinst,
         None,
     ) {
-        let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(font_lp.0 as usize), LPARAM(1));
+        let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
     }
+}
+
+unsafe fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    let _ = DeleteObject(brush);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_text_rect(
+    hdc: HDC,
+    text: &str,
+    mut rect: RECT,
+    font: HFONT,
+    color: COLORREF,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let old_font = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, color);
+    let mut w = to_wide(text);
+    if w.ends_with(&[0]) {
+        w.pop();
+    }
+    let _ = DrawTextW(hdc, &mut w, &mut rect, flags | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+}
+
+#[derive(Clone, Copy)]
+enum BtnTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+unsafe fn draw_pill_button(
+    hdc: HDC,
+    rect: RECT,
+    pressed: bool,
+    tone: BtnTone,
+    label: &str,
+    font: HFONT,
+    clear_bg: COLORREF,
+) {
+    let parent_fill = CreateSolidBrush(clear_bg);
+    let _ = FillRect(hdc, &rect, parent_fill);
+    let _ = DeleteObject(parent_fill);
+
+    let (fill, border, text_col) = match tone {
+        BtnTone::Primary => (
+            if pressed { COL_MINT_DARK } else { COL_MINT },
+            COL_MINT,
+            COL_MINT_TEXT,
+        ),
+        BtnTone::Secondary => (
+            if pressed { COL_BTN_PRESSED } else { COL_BTN_BG },
+            if pressed { COL_MINT } else { COL_BTN_BORDER },
+            COL_TEXT,
+        ),
+        BtnTone::Danger => (
+            if pressed { COL_DANGER_PRESSED } else { COL_DANGER_BG },
+            COL_DANGER_BORDER,
+            COL_DANGER_TEXT,
+        ),
+    };
+
+    draw_round_box(hdc, rect, 10, fill, border);
+    draw_text_rect(hdc, label, rect, font, text_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+unsafe fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a mut SetupState> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState;
+    if ptr.is_null() { None } else { Some(&mut *ptr) }
+}
+
+unsafe fn repaint_status_and_footer(hwnd: HWND, state: &mut SetupState) {
+    let path = get_ctrl_text(hwnd, IDC_PATH_EDIT);
+    state.refresh_rows(&path);
+    let area = RECT {
+        left: 20,
+        top: 152,
+        right: 544,
+        bottom: 430,
+    };
+    let _ = InvalidateRect(hwnd, Some(&area), true);
 }
 
 unsafe extern "system" fn setup_wnd_proc(
@@ -675,84 +971,36 @@ unsafe extern "system" fn setup_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            let state = &*(cs.lpCreateParams as *const SetupState);
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let font_lp = LPARAM(font.0 as isize);
-
-            add_ctrl(
-                hwnd,
-                hinst,
-                WC_STATICW,
-                &format!("{PLUGIN_NAME} v{PLUGIN_VERSION} - Hardware WebView2 Alert Source for Streamlabs Desktop"),
-                WINDOW_STYLE(0),
-                20,
-                16,
-                505,
-                22,
-                0,
-                font_lp,
-            );
-            add_ctrl(
-                hwnd,
-                hinst,
-                WC_STATICW,
-                "Streamlabs Desktop Installation Folder:",
-                WINDOW_STYLE(0),
-                20,
-                48,
-                505,
-                18,
-                0,
-                font_lp,
-            );
-
-            let detected = detect_streamlabs_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| r"C:\Program Files\Streamlabs OBS".to_string());
 
             add_ctrl(
                 hwnd,
                 hinst,
                 w!("Edit"),
-                &detected,
-                WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                &state.initial_path,
+                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                44,
+                110,
+                390,
                 20,
-                70,
-                405,
-                26,
                 IDC_PATH_EDIT,
-                font_lp,
+                state.font_body,
             );
             add_ctrl(
                 hwnd,
                 hinst,
                 w!("Button"),
                 "Browse...",
-                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-                435,
-                69,
-                90,
-                28,
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                446,
+                104,
+                84,
+                30,
                 IDC_BTN_BROWSE,
-                font_lp,
-            );
-
-            add_ctrl(
-                hwnd,
-                hinst,
-                w!("Edit"),
-                "",
-                WS_BORDER
-                    | WS_VSCROLL
-                    | WINDOW_STYLE(ES_MULTILINE as u32)
-                    | WINDOW_STYLE(ES_AUTOVSCROLL as u32)
-                    | WINDOW_STYLE(ES_READONLY as u32),
-                20,
-                112,
-                505,
-                148,
-                IDC_INFO_BOX,
-                font_lp,
+                state.font_bold,
             );
 
             add_ctrl(
@@ -760,91 +1008,240 @@ unsafe extern "system" fn setup_wnd_proc(
                 hinst,
                 w!("Button"),
                 "Install / Repair",
-                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
                 20,
-                278,
-                122,
-                34,
+                350,
+                156,
+                38,
                 IDC_BTN_INSTALL,
-                font_lp,
+                state.font_bold,
             );
             add_ctrl(
                 hwnd,
                 hinst,
                 w!("Button"),
                 "Uninstall",
-                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-                152,
-                278,
-                112,
-                34,
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                186,
+                350,
+                110,
+                38,
                 IDC_BTN_UNINSTALL,
-                font_lp,
+                state.font_bold,
             );
             add_ctrl(
                 hwnd,
                 hinst,
                 w!("Button"),
                 "Check for Updates",
-                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-                274,
-                278,
-                130,
-                34,
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                306,
+                350,
+                138,
+                38,
                 IDC_BTN_UPDATE,
-                font_lp,
+                state.font_bold,
             );
             add_ctrl(
                 hwnd,
                 hinst,
                 w!("Button"),
                 "GitHub",
-                WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-                414,
-                278,
-                111,
-                34,
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                454,
+                350,
+                90,
+                38,
                 IDC_BTN_GITHUB,
-                font_lp,
+                state.font_bold,
             );
 
-            add_ctrl(
-                hwnd,
-                hinst,
-                WC_STATICW,
-                &format!("Repository: {GITHUB_REPO}"),
-                WINDOW_STYLE(0),
-                20,
-                330,
-                505,
-                36,
-                IDC_STATUS_LABEL,
-                font_lp,
-            );
-
-            refresh_status_box(hwnd);
             LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(state) = state_from_hwnd(hwnd) {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, COL_TEXT);
+                SetBkColor(hdc, COL_INPUT_BG);
+                return LRESULT(state.edit_brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(state) = state_from_hwnd(hwnd) {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let _ = FillRect(hdc, &client, state.bg_brush);
+
+                // Header
+                if !state.hicon.is_invalid() {
+                    let _ = DrawIconEx(hdc, 20, 18, state.hicon, 36, 36, 0, None, DI_NORMAL);
+                }
+                draw_text_rect(
+                    hdc,
+                    PLUGIN_NAME,
+                    RECT { left: 66, top: 16, right: 260, bottom: 42 },
+                    state.font_title,
+                    COL_TEXT,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                draw_round_box(
+                    hdc,
+                    RECT { left: 202, top: 19, right: 264, bottom: 39 },
+                    10,
+                    COL_CARD,
+                    COL_MINT_DARK,
+                );
+                draw_text_rect(
+                    hdc,
+                    &format!("v{PLUGIN_VERSION}"),
+                    RECT { left: 202, top: 19, right: 264, bottom: 39 },
+                    state.font_small,
+                    COL_MINT,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text_rect(
+                    hdc,
+                    "Hardware WebView2 GPU Alert Source for Streamlabs Desktop",
+                    RECT { left: 66, top: 41, right: 544, bottom: 60 },
+                    state.font_small,
+                    COL_MUTED,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+
+                // Streamlabs Location Card
+                draw_round_box(
+                    hdc,
+                    RECT { left: 20, top: 72, right: 544, bottom: 146 },
+                    14,
+                    COL_CARD,
+                    COL_CARD_BORDER,
+                );
+                draw_text_rect(
+                    hdc,
+                    "STREAMLABS DESKTOP INSTALLATION FOLDER",
+                    RECT { left: 36, top: 80, right: 520, bottom: 96 },
+                    state.font_small,
+                    COL_MINT,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                draw_round_box(
+                    hdc,
+                    RECT { left: 36, top: 104, right: 440, bottom: 134 },
+                    8,
+                    COL_INPUT_BG,
+                    COL_INPUT_BORDER,
+                );
+
+                // Status Card
+                draw_round_box(
+                    hdc,
+                    RECT { left: 20, top: 158, right: 544, bottom: 336 },
+                    14,
+                    COL_CARD,
+                    COL_CARD_BORDER,
+                );
+                draw_text_rect(
+                    hdc,
+                    "ENVIRONMENT STATUS",
+                    RECT { left: 36, top: 168, right: 520, bottom: 185 },
+                    state.font_small,
+                    COL_MINT,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+
+                let mut y = 192;
+                for row in &state.rows {
+                    let col = row.dot.colorref();
+                    let b = CreateSolidBrush(col);
+                    let p = CreatePen(PS_SOLID, 1, col);
+                    let ob = SelectObject(hdc, b);
+                    let op = SelectObject(hdc, p);
+                    let _ = Ellipse(hdc, 38, y + 6, 46, y + 14);
+                    SelectObject(hdc, ob);
+                    SelectObject(hdc, op);
+                    let _ = DeleteObject(b);
+                    let _ = DeleteObject(p);
+
+                    draw_text_rect(
+                        hdc,
+                        row.label,
+                        RECT { left: 54, top: y, right: 235, bottom: y + 22 },
+                        state.font_body,
+                        COL_MUTED,
+                        DT_LEFT | DT_SINGLELINE,
+                    );
+                    draw_text_rect(
+                        hdc,
+                        &row.value,
+                        RECT { left: 235, top: y, right: 526, bottom: y + 22 },
+                        state.font_bold,
+                        COL_TEXT,
+                        DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    y += 23;
+                }
+
+                // Footer Status
+                draw_text_rect(
+                    hdc,
+                    &state.footer_text,
+                    RECT { left: 22, top: 398, right: 544, bottom: 426 },
+                    state.font_small,
+                    state.footer_tone.colorref(),
+                    DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+                );
+
+                let _ = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            }
+            let _ = EndPaint(hwnd, &mut ps);
+            LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            let Some(state) = state_from_hwnd(hwnd) else {
+                return LRESULT(0);
+            };
+            match dis.CtlID as i32 {
+                IDC_BTN_BROWSE => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "Browse...", state.font_bold, COL_CARD),
+                IDC_BTN_INSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Primary, "Install / Repair", state.font_bold, COL_BG),
+                IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
+                IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
+                IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
+                _ => {}
+            }
+            LRESULT(1)
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
+            let Some(state) = state_from_hwnd(hwnd) else {
+                return LRESULT(0);
+            };
             match id {
                 IDC_BTN_BROWSE => {
                     if let Some(chosen) = browse_folder(hwnd) {
                         set_ctrl_text(hwnd, IDC_PATH_EDIT, &chosen.to_string_lossy());
-                        refresh_status_box(hwnd);
+                        repaint_status_and_footer(hwnd, state);
                     }
                 }
                 IDC_BTN_INSTALL => {
-                    set_ctrl_text(hwnd, IDC_STATUS_LABEL, "Installing Better Alerts...");
+                    state.footer_text = "Installing Better Alerts...".into();
+                    state.footer_tone = DotColor::Amber;
+                    repaint_status_and_footer(hwnd, state);
                     match perform_install(hwnd) {
                         Ok(msg) => {
-                            refresh_status_box(hwnd);
-                            set_ctrl_text(hwnd, IDC_STATUS_LABEL, "Installation complete.");
+                            state.footer_text = "Installation complete.".into();
+                            state.footer_tone = DotColor::Mint;
+                            repaint_status_and_footer(hwnd, state);
                             msg_box(hwnd, "Better Alerts Setup", &msg, MB_OK | MB_ICONINFORMATION);
                         }
                         Err(err) => {
-                            refresh_status_box(hwnd);
-                            set_ctrl_text(hwnd, IDC_STATUS_LABEL, &err);
+                            state.footer_text = err.clone();
+                            state.footer_tone = DotColor::Rose;
+                            repaint_status_and_footer(hwnd, state);
                             msg_box(hwnd, "Better Alerts Setup - Error", &err, MB_OK | MB_ICONERROR);
                         }
                     }
@@ -857,23 +1254,29 @@ unsafe extern "system" fn setup_wnd_proc(
                         MB_YESNO | MB_ICONQUESTION,
                     );
                     if confirm == IDYES {
-                        set_ctrl_text(hwnd, IDC_STATUS_LABEL, "Uninstalling Better Alerts...");
+                        state.footer_text = "Uninstalling Better Alerts...".into();
+                        state.footer_tone = DotColor::Amber;
+                        repaint_status_and_footer(hwnd, state);
                         match perform_uninstall(hwnd) {
                             Ok(msg) => {
-                                refresh_status_box(hwnd);
-                                set_ctrl_text(hwnd, IDC_STATUS_LABEL, "Uninstall complete.");
+                                state.footer_text = "Uninstall complete.".into();
+                                state.footer_tone = DotColor::Mint;
+                                repaint_status_and_footer(hwnd, state);
                                 msg_box(hwnd, "Better Alerts Setup", &msg, MB_OK | MB_ICONINFORMATION);
                             }
                             Err(err) => {
-                                refresh_status_box(hwnd);
-                                set_ctrl_text(hwnd, IDC_STATUS_LABEL, &err);
+                                state.footer_text = err.clone();
+                                state.footer_tone = DotColor::Rose;
+                                repaint_status_and_footer(hwnd, state);
                                 msg_box(hwnd, "Better Alerts Setup - Error", &err, MB_OK | MB_ICONERROR);
                             }
                         }
                     }
                 }
                 IDC_BTN_UPDATE => {
-                    set_ctrl_text(hwnd, IDC_STATUS_LABEL, "Checking GitHub for updates...");
+                    state.footer_text = "Checking GitHub Releases for updates...".into();
+                    state.footer_tone = DotColor::Muted;
+                    repaint_status_and_footer(hwnd, state);
                     let hwnd_raw = hwnd.0 as usize;
                     std::thread::spawn(move || {
                         let res = check_for_updates();
@@ -898,47 +1301,44 @@ unsafe extern "system" fn setup_wnd_proc(
         WM_APP_UPDATE_RESULT => {
             if lparam.0 != 0 {
                 let res = Box::from_raw(lparam.0 as *mut UpdateCheckResult);
-                match *res {
-                    UpdateCheckResult::UpToDate {
-                        current_version,
-                        latest_version,
-                    } => {
-                        set_ctrl_text(
-                            hwnd,
-                            IDC_STATUS_LABEL,
-                            &format!(
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    match *res {
+                        UpdateCheckResult::UpToDate {
+                            current_version,
+                            latest_version,
+                        } => {
+                            state.footer_text = format!(
                                 "Up to date (v{current_version}, latest v{latest_version})."
-                            ),
-                        );
-                    }
-                    UpdateCheckResult::UpdateAvailable {
-                        current_version,
-                        latest_version,
-                        url,
-                    } => {
-                        set_ctrl_text(
-                            hwnd,
-                            IDC_STATUS_LABEL,
-                            &format!("Update available: v{current_version} -> v{latest_version}"),
-                        );
-                        let choice = msg_box(
-                            hwnd,
-                            "Better Alerts - Update Available",
-                            &format!(
-                                "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
-                            ),
-                            MB_YESNO | MB_ICONINFORMATION,
-                        );
-                        if choice == IDYES {
-                            open_url(&url);
+                            );
+                            state.footer_tone = DotColor::Mint;
+                            repaint_status_and_footer(hwnd, state);
                         }
-                    }
-                    UpdateCheckResult::Error(e) => {
-                        set_ctrl_text(
-                            hwnd,
-                            IDC_STATUS_LABEL,
-                            &format!("Update check failed: {e}"),
-                        );
+                        UpdateCheckResult::UpdateAvailable {
+                            current_version,
+                            latest_version,
+                            url,
+                        } => {
+                            state.footer_text =
+                                format!("Update available: v{current_version} -> v{latest_version}");
+                            state.footer_tone = DotColor::Amber;
+                            repaint_status_and_footer(hwnd, state);
+                            let choice = msg_box(
+                                hwnd,
+                                "Better Alerts - Update Available",
+                                &format!(
+                                    "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
+                                ),
+                                MB_YESNO | MB_ICONINFORMATION,
+                            );
+                            if choice == IDYES {
+                                open_url(&url);
+                            }
+                        }
+                        UpdateCheckResult::Error(e) => {
+                            state.footer_text = format!("Update check failed: {e}");
+                            state.footer_tone = DotColor::Rose;
+                            repaint_status_and_footer(hwnd, state);
+                        }
                     }
                 }
             }
@@ -950,6 +1350,14 @@ unsafe extern "system" fn setup_wnd_proc(
         }
         WM_DESTROY => {
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
