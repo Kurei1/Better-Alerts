@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alert_engine_core::backend_loader::backends_root_dir;
 use alert_engine_core::plugin_settings::{
@@ -45,24 +46,31 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
     BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetClientRect, GetDlgItem, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BS_OWNERDRAW, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDYES, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_NCDESTROY,
-    WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    CallWindowProcW, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect, GetDlgItem, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
+    BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES,
+    LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WM_SETICON, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+static ORIG_BTN_PROC: AtomicUsize = AtomicUsize::new(0);
 
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
 
@@ -842,6 +850,49 @@ fn run_setup_window() {
     }
 }
 
+unsafe extern "system" fn hover_btn_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_MOUSELEAVE_MSG => {
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_SETCURSOR => {
+            if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                let _ = SetCursor(hand);
+                return LRESULT(1);
+            }
+        }
+        _ => {}
+    }
+    let orig = ORIG_BTN_PROC.load(Ordering::Acquire) as isize;
+    if orig != 0 {
+        let orig_fn: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(orig_fn, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 unsafe fn add_ctrl(
     parent: HWND,
     hinst: HINSTANCE,
@@ -871,19 +922,49 @@ unsafe fn add_ctrl(
         None,
     ) {
         let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if (style.0 & (BS_OWNERDRAW as u32)) != 0 {
+            let prev = SetWindowLongPtrW(ctrl, GWLP_WNDPROC, hover_btn_proc as *const () as usize as isize);
+            let _ = ORIG_BTN_PROC.compare_exchange(
+                0,
+                prev as usize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 }
 
-unsafe fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+unsafe fn draw_round_box_ex(
+    hdc: HDC,
+    rect: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: COLORREF,
+    border_width: i32,
+) {
+    let r = if border_width > 1 {
+        RECT {
+            left: rect.left + 1,
+            top: rect.top + 1,
+            right: rect.right - 1,
+            bottom: rect.bottom - 1,
+        }
+    } else {
+        rect
+    };
     let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, border);
+    let pen = CreatePen(PS_SOLID, border_width, border);
     let old_b = SelectObject(hdc, brush);
     let old_p = SelectObject(hdc, pen);
-    let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
     SelectObject(hdc, old_b);
     SelectObject(hdc, old_p);
     let _ = DeleteObject(brush);
     let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    draw_round_box_ex(hdc, rect, radius, fill, border, 1);
 }
 
 unsafe fn draw_text_rect(
@@ -916,6 +997,7 @@ unsafe fn draw_pill_button(
     hdc: HDC,
     rect: RECT,
     pressed: bool,
+    hovered: bool,
     tone: BtnTone,
     label: &str,
     font: HFONT,
@@ -925,36 +1007,53 @@ unsafe fn draw_pill_button(
     let _ = FillRect(hdc, &rect, parent_fill);
     let _ = DeleteObject(parent_fill);
 
-    let (fill, border, text_col) = match tone {
-        BtnTone::Primary => (
-            if pressed { COL_MINT_DARK } else { COL_MINT },
-            COL_MINT,
-            COL_MINT_TEXT,
-        ),
-        BtnTone::Secondary => (
-            if pressed { COL_BTN_PRESSED } else { COL_BTN_BG },
-            if pressed { COL_MINT } else { COL_BTN_BORDER },
-            COL_TEXT,
-        ),
-        BtnTone::Danger => (
-            if pressed { COL_DANGER_PRESSED } else { COL_DANGER_BG },
-            COL_DANGER_BORDER,
-            COL_DANGER_TEXT,
-        ),
+    let (fill, border, border_w, text_col) = match tone {
+        BtnTone::Primary => {
+            if pressed {
+                (COL_MINT_DARK, COL_MINT, 2, COL_MINT_TEXT)
+            } else if hovered {
+                (rgb(168, 255, 229), rgb(218, 255, 244), 2, COL_MINT_TEXT)
+            } else {
+                (COL_MINT, COL_MINT, 1, COL_MINT_TEXT)
+            }
+        }
+        BtnTone::Secondary => {
+            if pressed {
+                (COL_BTN_PRESSED, COL_MINT, 2, COL_TEXT)
+            } else if hovered {
+                (rgb(33, 58, 74), COL_MINT, 2, COL_TEXT)
+            } else {
+                (COL_BTN_BG, COL_BTN_BORDER, 1, COL_TEXT)
+            }
+        }
+        BtnTone::Danger => {
+            if pressed {
+                (COL_DANGER_PRESSED, COL_ROSE, 2, COL_DANGER_TEXT)
+            } else if hovered {
+                (rgb(90, 32, 48), COL_ROSE, 2, COL_DANGER_TEXT)
+            } else {
+                (COL_DANGER_BG, COL_DANGER_BORDER, 1, COL_DANGER_TEXT)
+            }
+        }
     };
 
-    draw_round_box(hdc, rect, 10, fill, border);
+    draw_round_box_ex(hdc, rect, 10, fill, border, border_w);
     draw_text_rect(hdc, label, rect, font, text_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-unsafe fn draw_support_button(hdc: HDC, rect: RECT, pressed: bool, font: HFONT) {
+unsafe fn draw_support_button(hdc: HDC, rect: RECT, pressed: bool, hovered: bool, font: HFONT) {
     let clear = CreateSolidBrush(COL_BG);
     let _ = FillRect(hdc, &rect, clear);
     let _ = DeleteObject(clear);
 
-    let fill = if pressed { rgb(82, 28, 54) } else { rgb(54, 21, 38) };
-    let border = if pressed { rgb(249, 168, 212) } else { rgb(244, 114, 182) };
-    draw_round_box(hdc, rect, 18, fill, border);
+    let (fill, border, border_w) = if pressed {
+        (rgb(96, 32, 62), rgb(253, 186, 222), 2)
+    } else if hovered {
+        (rgb(84, 28, 56), rgb(253, 164, 212), 2)
+    } else {
+        (rgb(54, 21, 38), rgb(244, 114, 182), 1)
+    };
+    draw_round_box_ex(hdc, rect, 18, fill, border, border_w);
 
     let heart_rect = RECT {
         left: rect.left + 12,
@@ -1243,16 +1342,17 @@ unsafe extern "system" fn setup_wnd_proc(
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            let hovered = GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) != 0;
             let Some(state) = state_from_hwnd(hwnd) else {
                 return LRESULT(0);
             };
             match dis.CtlID as i32 {
-                IDC_BTN_BROWSE => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "Browse...", state.font_bold, COL_CARD),
-                IDC_BTN_INSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Primary, "Install / Repair", state.font_bold, COL_BG),
-                IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
-                IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
-                IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
-                IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, state.font_bold),
+                IDC_BTN_BROWSE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "Browse...", state.font_bold, COL_CARD),
+                IDC_BTN_INSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Primary, "Install / Repair", state.font_bold, COL_BG),
+                IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
+                IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
+                IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
+                IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, hovered, state.font_bold),
                 _ => {}
             }
             LRESULT(1)
