@@ -1,0 +1,9 @@
+/target
+/to share
+.env
+*.bak
+*.tmp
+*.pdb
+*.user
+.DS_Store
+Thumbs.db

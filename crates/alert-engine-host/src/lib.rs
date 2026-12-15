@@ -1,0 +1,651 @@
+mod obs_ffi;
+mod properties;
+mod settings_dialog;
+
+use std::ffi::{c_char, c_void, CString};
+use std::mem::offset_of;
+use std::path::PathBuf;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use alert_backend_abi::ALERT_OK;
+use alert_engine_core::backend_loader::{backends_root_dir, LoadedBackend};
+use alert_engine_core::slobs_ui_patcher::{ensure_streamlabs_ui_patched, PatchStatus};
+use obs_ffi::{
+    gs_draw_sprite, gs_effect_get_param_by_name, gs_effect_loop, gs_effect_set_texture,
+    gs_get_device_obj, gs_texture_create, gs_texture_destroy, gs_texture_open_shared,
+    gs_texture_set_image, obs_data_release, obs_enter_graphics, obs_get_base_effect,
+    obs_leave_graphics, obs_log, obs_register_source_s, obs_source_get_settings,
+    obs_source_update_properties, GsEffect, GsTexture, ObsData, ObsModule, ObsSource,
+    ObsSourceInfo, GS_DYNAMIC, GS_RGBA, LIBOBS_API_VER, LOG_INFO, LOG_WARNING,
+    OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_SOURCE_CUSTOM_DRAW, OBS_SOURCE_SRGB,
+    OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_VIDEO,
+};
+use parking_lot::Mutex;
+use properties::{
+    get_bool, get_defaults, get_i64, get_properties, get_str, set_str, update_status_on_source,
+    PROP_ALERT_URL, PROP_CONN_STATUS, PROP_HEIGHT, PROP_MUTE_AUDIO, PROP_WIDTH,
+};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+
+static mut OBS_MODULE_POINTER: *mut ObsModule = ptr::null_mut();
+
+pub struct SafeSourceRef {
+    source: Mutex<*mut ObsSource>,
+    alive: AtomicBool,
+}
+
+unsafe impl Send for SafeSourceRef {}
+unsafe impl Sync for SafeSourceRef {}
+
+impl SafeSourceRef {
+    fn new(source: *mut ObsSource) -> Self {
+        Self {
+            source: Mutex::new(source),
+            alive: AtomicBool::new(!source.is_null()),
+        }
+    }
+
+    pub fn get_settings(&self) -> Option<*mut ObsData> {
+        if !self.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.source.lock();
+        if (*guard).is_null() {
+            return None;
+        }
+        let data = unsafe { obs_source_get_settings(*guard) };
+        if data.is_null() {
+            None
+        } else {
+            Some(data)
+        }
+    }
+
+    pub fn release_settings(&self, data: *mut ObsData) {
+        if !data.is_null() {
+            unsafe { obs_data_release(data) };
+        }
+    }
+
+    pub fn update_properties(&self) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let guard = self.source.lock();
+        if !(*guard).is_null() {
+            unsafe { obs_source_update_properties(*guard) };
+        }
+    }
+
+    fn clear(&self) {
+        self.alive.store(false, Ordering::Release);
+        *self.source.lock() = ptr::null_mut();
+    }
+}
+
+struct RenderState {
+    width: u32,
+    height: u32,
+    backend_width: u32,
+    backend_height: u32,
+    alert_url: String,
+    mute_audio: bool,
+    backend: Option<LoadedBackend>,
+    last_shared_handle: usize,
+    shared_tex: Option<NonNull<GsTexture>>,
+    fallback_tex: Option<NonNull<GsTexture>>,
+    fallback_size: (u32, u32),
+    last_tick_at: Option<Instant>,
+    last_status: String,
+    backend_load_error: Option<String>,
+}
+
+unsafe impl Send for RenderState {}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            backend_width: 0,
+            backend_height: 0,
+            alert_url: String::new(),
+            mute_audio: false,
+            backend: None,
+            last_shared_handle: 0,
+            shared_tex: None,
+            fallback_tex: None,
+            fallback_size: (0, 0),
+            last_tick_at: None,
+            last_status: "Enter an Alert URL and click Done or Reload Page.".into(),
+            backend_load_error: None,
+        }
+    }
+}
+
+pub struct AlertSourceState {
+    source_ref: Arc<SafeSourceRef>,
+    render: Arc<Mutex<RenderState>>,
+}
+
+impl AlertSourceState {
+    fn new(source: *mut ObsSource) -> Self {
+        Self {
+            source_ref: Arc::new(SafeSourceRef::new(source)),
+            render: Arc::new(Mutex::new(RenderState::default())),
+        }
+    }
+
+    fn ensure_backend_ready(&self, width: u32, height: u32) -> Result<(), String> {
+        {
+            let guard = self.render.lock();
+            if guard.backend.as_ref().is_some_and(LoadedBackend::is_initialized)
+                && guard.backend_width == width
+                && guard.backend_height == height
+            {
+                return Ok(());
+            }
+        }
+
+        let d3d11_dev = unsafe {
+            obs_enter_graphics();
+            let ptr = gs_get_device_obj();
+            obs_leave_graphics();
+            ptr
+        };
+
+        let mut guard = self.render.lock();
+        if guard.backend.is_none() {
+            let dll_path = resolve_webview2_backend_dll().ok_or_else(|| {
+                format!(
+                    "backend_webview2_gpu.dll not found in {}",
+                    backends_root_dir().join("webview2-gpu").display()
+                )
+            })?;
+            let loaded = LoadedBackend::load("webview2-gpu", &dll_path)?;
+            guard.backend = Some(loaded);
+            guard.backend_load_error = None;
+        }
+
+        if guard.backend_width != width
+            || guard.backend_height != height
+            || !guard
+                .backend
+                .as_ref()
+                .is_some_and(LoadedBackend::is_initialized)
+        {
+            let backend = guard.backend.as_mut().expect("backend loaded above");
+            let rc = backend.init(d3d11_dev, width, height, 60);
+            if rc != ALERT_OK {
+                return Err(format!("webview2-gpu init failed (code {rc})"));
+            }
+            guard.backend_width = width;
+            guard.backend_height = height;
+            guard.last_shared_handle = 0;
+        }
+        Ok(())
+    }
+
+    fn apply_settings(&self, settings: *mut ObsData, is_initial: bool) {
+        let width = get_i64(settings, PROP_WIDTH, 1280).clamp(128, 3840) as u32;
+        let height = get_i64(settings, PROP_HEIGHT, 720).clamp(128, 2160) as u32;
+        let alert_url = get_str(settings, PROP_ALERT_URL).trim().to_string();
+        let mute_audio = get_bool(settings, PROP_MUTE_AUDIO, false);
+
+        let (prev_url, prev_mute, prev_w, prev_h, had_backend) = {
+            let mut r = self.render.lock();
+            let prev = (
+                r.alert_url.clone(),
+                r.mute_audio,
+                r.width,
+                r.height,
+                r.backend.is_some(),
+            );
+            r.width = width;
+            r.height = height;
+            r.alert_url = alert_url.clone();
+            r.mute_audio = mute_audio;
+            prev
+        };
+
+        let size_changed = prev_w != width || prev_h != height;
+        if let Err(err) = self.ensure_backend_ready(width, height) {
+            obs_log(LOG_WARNING, &format!("Native Alert Player backend error: {err}"));
+            let mut r = self.render.lock();
+            r.backend_load_error = Some(err.clone());
+            r.last_status = err.clone();
+            drop(r);
+            set_str(settings, PROP_CONN_STATUS, &err);
+            return;
+        }
+
+        let need_navigate = is_initial || !had_backend || size_changed || prev_url != alert_url;
+        let need_mute_sync = is_initial || !had_backend || size_changed || prev_mute != mute_audio;
+
+        let new_status = {
+            let mut r = self.render.lock();
+            let Some(backend) = r.backend.as_mut() else {
+                return;
+            };
+            let vt = backend.vtable();
+
+            if need_mute_sync {
+                let vol = if mute_audio { 0.0 } else { 1.0 };
+                (vt.set_volume)(vt.instance, vol);
+            }
+
+            if alert_url.is_empty() {
+                if need_navigate {
+                    (vt.stop)(vt.instance);
+                    (vt.clear)(vt.instance);
+                }
+                "Idle — Enter an Alert URL".to_string()
+            } else if !is_supported_alert_url(&alert_url) {
+                if need_navigate {
+                    (vt.stop)(vt.instance);
+                }
+                "Unsupported URL (expected https://, http://, ws://, wss://, or file://)"
+                    .to_string()
+            } else {
+                if need_navigate {
+                    if let Ok(c_url) = CString::new(alert_url.as_str()) {
+                        let rc = (vt.play)(vt.instance, c_url.as_ptr(), ptr::null(), true);
+                        if rc != ALERT_OK {
+                            format!("WebView2 navigation failed (code {rc})")
+                        } else {
+                            let muted_suffix = if mute_audio { " [Muted]" } else { "" };
+                            format!(
+                                "Active ({width}x{height}){muted_suffix}: {}",
+                                summarize_url(&alert_url)
+                            )
+                        }
+                    } else {
+                        "Invalid Alert URL (contains null byte)".to_string()
+                    }
+                } else {
+                    let muted_suffix = if mute_audio { " [Muted]" } else { "" };
+                    format!(
+                        "Active ({width}x{height}){muted_suffix}: {}",
+                        summarize_url(&alert_url)
+                    )
+                }
+            }
+        };
+
+        let status_changed = {
+            let mut r = self.render.lock();
+            let changed = r.last_status != new_status;
+            r.last_status = new_status.clone();
+            changed
+        };
+        if status_changed || is_initial {
+            set_str(settings, PROP_CONN_STATUS, &new_status);
+        }
+    }
+
+    pub fn reload_page(&self) {
+        let (width, height, alert_url, mute_audio) = {
+            let r = self.render.lock();
+            (r.width, r.height, r.alert_url.clone(), r.mute_audio)
+        };
+
+        if let Err(err) = self.ensure_backend_ready(width, height) {
+            update_status_on_source(&self.source_ref, &err);
+            return;
+        }
+
+        let status = {
+            let mut r = self.render.lock();
+            if let Some(backend) = r.backend.as_mut() {
+                let vt = backend.vtable();
+                (vt.set_volume)(vt.instance, if mute_audio { 0.0 } else { 1.0 });
+                if alert_url.trim().is_empty() {
+                    (vt.stop)(vt.instance);
+                    (vt.clear)(vt.instance);
+                    "Idle — Enter an Alert URL".to_string()
+                } else if !is_supported_alert_url(&alert_url) {
+                    "Unsupported URL (expected https://, http://, ws://, wss://, or file://)"
+                        .to_string()
+                } else if let Ok(c_url) = CString::new(alert_url.as_str()) {
+                    (vt.stop)(vt.instance);
+                    let rc = (vt.play)(vt.instance, c_url.as_ptr(), ptr::null(), true);
+                    if rc == ALERT_OK {
+                        format!(
+                            "Reloaded ({width}x{height}): {}",
+                            summarize_url(&alert_url)
+                        )
+                    } else {
+                        format!("Reload failed (code {rc})")
+                    }
+                } else {
+                    "Invalid Alert URL".to_string()
+                }
+            } else {
+                "WebView2 backend not loaded".to_string()
+            }
+        };
+
+        self.render.lock().last_status = status.clone();
+        update_status_on_source(&self.source_ref, &status);
+    }
+
+    fn destroy_textures(r: &mut RenderState) {
+        unsafe {
+            obs_enter_graphics();
+            if let Some(tex) = r.shared_tex.take() {
+                gs_texture_destroy(tex.as_ptr());
+            }
+            if let Some(tex) = r.fallback_tex.take() {
+                gs_texture_destroy(tex.as_ptr());
+            }
+            obs_leave_graphics();
+        }
+        r.last_shared_handle = 0;
+        r.fallback_size = (0, 0);
+    }
+}
+
+impl Drop for AlertSourceState {
+    fn drop(&mut self) {
+        self.source_ref.clear();
+        let mut r = self.render.lock();
+        Self::destroy_textures(&mut r);
+        if let Some(backend) = r.backend.take() {
+            drop(backend);
+        }
+    }
+}
+
+fn is_supported_alert_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("file://")
+}
+
+fn summarize_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((before_q, _)) = trimmed.split_once('?') {
+        if before_q.len() > 64 {
+            format!("{}...", &before_q[..64])
+        } else {
+            format!("{before_q}?***")
+        }
+    } else if trimmed.len() > 72 {
+        format!("{}...", &trimmed[..72])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn current_module_dll_path() -> Option<PathBuf> {
+    let mut hmodule = HMODULE::default();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(obs_module_load as *const u16),
+            &mut hmodule,
+        )
+    };
+    if ok.is_err() || hmodule.is_invalid() {
+        return None;
+    }
+    let mut buf = vec![0u16; 4096];
+    let len = unsafe { GetModuleFileNameW(hmodule, &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+fn resolve_webview2_backend_dll() -> Option<PathBuf> {
+    let appdata_candidate = backends_root_dir()
+        .join("webview2-gpu")
+        .join("backend_webview2_gpu.dll");
+    if appdata_candidate.is_file() {
+        return Some(appdata_candidate);
+    }
+
+    if let Some(mod_dir) = current_module_dll_path().and_then(|p| p.parent().map(PathBuf::from)) {
+        for rel in [
+            mod_dir.join("backend_webview2_gpu.dll"),
+            mod_dir
+                .join("alert-backends")
+                .join("webview2-gpu")
+                .join("backend_webview2_gpu.dll"),
+        ] {
+            if rel.is_file() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+unsafe extern "C" fn source_get_name(_type_data: *mut c_void) -> *const c_char {
+    c"Better Alerts".as_ptr()
+}
+
+unsafe extern "C" fn source_create(settings: *mut ObsData, source: *mut ObsSource) -> *mut c_void {
+    let state = Box::new(AlertSourceState::new(source));
+    state.apply_settings(settings, true);
+    Box::into_raw(state).cast()
+}
+
+unsafe extern "C" fn source_destroy(data: *mut c_void) {
+    if !data.is_null() {
+        drop(Box::from_raw(data as *mut AlertSourceState));
+    }
+}
+
+unsafe extern "C" fn source_get_width(data: *mut c_void) -> u32 {
+    if data.is_null() {
+        return 1280;
+    }
+    let state = &*(data as *mut AlertSourceState);
+    state.render.lock().width
+}
+
+unsafe extern "C" fn source_get_height(data: *mut c_void) -> u32 {
+    if data.is_null() {
+        return 720;
+    }
+    let state = &*(data as *mut AlertSourceState);
+    state.render.lock().height
+}
+
+unsafe extern "C" fn source_update(data: *mut c_void, settings: *mut ObsData) {
+    if data.is_null() {
+        return;
+    }
+    let state = &*(data as *mut AlertSourceState);
+    state.apply_settings(settings, false);
+}
+
+unsafe extern "C" fn source_video_tick(data: *mut c_void, seconds: f32) {
+    if data.is_null() {
+        return;
+    }
+    let state = &*(data as *mut AlertSourceState);
+    let mut r = state.render.lock();
+    let now = Instant::now();
+    let delta_ns = r
+        .last_tick_at
+        .map(|prev| now.saturating_duration_since(prev).as_nanos() as u64)
+        .unwrap_or_else(|| (seconds.max(0.0) * 1_000_000_000.0) as u64);
+    r.last_tick_at = Some(now);
+
+    if let Some(backend) = r.backend.as_mut() {
+        let vt = backend.vtable();
+        (vt.tick)(vt.instance, delta_ns);
+    }
+}
+
+unsafe extern "C" fn source_video_render(data: *mut c_void, _effect: *mut GsEffect) {
+    if data.is_null() {
+        return;
+    }
+    let state = &*(data as *mut AlertSourceState);
+    let mut r = state.render.lock();
+    let width = r.width;
+    let height = r.height;
+
+    let Some(backend) = r.backend.as_ref() else {
+        return;
+    };
+    let vt = backend.vtable();
+    let handle = (vt.get_shared_texture_handle)(vt.instance) as usize;
+
+    let mut tex_to_draw: Option<*mut GsTexture> = None;
+    if handle != 0 {
+        if handle != r.last_shared_handle || r.shared_tex.is_none() {
+            if let Some(old) = r.shared_tex.take() {
+                gs_texture_destroy(old.as_ptr());
+            }
+            let opened = gs_texture_open_shared(handle as u32);
+            r.last_shared_handle = handle;
+            r.shared_tex = NonNull::new(opened);
+        }
+        tex_to_draw = r.shared_tex.map(NonNull::as_ptr);
+    } else {
+        let mut frame_ptr: *const u8 = ptr::null();
+        let mut fw: u32 = 0;
+        let mut fh: u32 = 0;
+        let mut stride: u32 = 0;
+        let rc =
+            (vt.get_frame_rgba_fallback)(vt.instance, &mut frame_ptr, &mut fw, &mut fh, &mut stride);
+        if rc == ALERT_OK && !frame_ptr.is_null() && fw > 0 && fh > 0 {
+            if r.fallback_tex.is_none() || r.fallback_size != (fw, fh) {
+                if let Some(old) = r.fallback_tex.take() {
+                    gs_texture_destroy(old.as_ptr());
+                }
+                let created =
+                    gs_texture_create(fw, fh, GS_RGBA, 1, ptr::null_mut(), GS_DYNAMIC);
+                r.fallback_tex = NonNull::new(created);
+                r.fallback_size = (fw, fh);
+            }
+            if let Some(tex) = r.fallback_tex {
+                gs_texture_set_image(tex.as_ptr(), frame_ptr, stride, false);
+                tex_to_draw = Some(tex.as_ptr());
+            }
+        }
+    }
+
+    let Some(tex) = tex_to_draw else {
+        return;
+    };
+    let eff = obs_get_base_effect(OBS_EFFECT_PREMULTIPLIED_ALPHA);
+    if eff.is_null() {
+        return;
+    }
+    let image_param = gs_effect_get_param_by_name(eff, c"image".as_ptr());
+    if !image_param.is_null() {
+        gs_effect_set_texture(image_param, tex);
+    }
+    while gs_effect_loop(eff, c"Draw".as_ptr()) {
+        gs_draw_sprite(tex, 0, width, height);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obs_module_set_pointer(module: *mut ObsModule) {
+    OBS_MODULE_POINTER = module;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obs_module_ver() -> u32 {
+    LIBOBS_API_VER
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_name() -> *const c_char {
+    c"Better Alerts".as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_author() -> *const c_char {
+    c"Kurei1".as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_description() -> *const c_char {
+    c"Hardware-accelerated WebView2 GPU alert player for Streamlabs Desktop.".as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_load() -> bool {
+    alert_engine_core::set_logger(obs_log);
+
+    if let Some(dll_path) = current_module_dll_path() {
+        std::thread::spawn(move || match ensure_streamlabs_ui_patched(&dll_path) {
+            Ok(PatchStatus::AlreadyPatched) => {
+                obs_log(LOG_INFO, "Streamlabs UI hooks verified (already patched).");
+            }
+            Ok(PatchStatus::Patched) => {
+                obs_log(
+                    LOG_INFO,
+                    "Restored Streamlabs UI hooks (force-local-bundles / app.asar); restart Streamlabs if the new source is missing from Add Source.",
+                );
+            }
+            Ok(PatchStatus::NotStreamlabs) => {}
+            Err(err) => {
+                obs_log(
+                    LOG_WARNING,
+                    &format!("Streamlabs UI auto-patch check could not complete: {err}"),
+                );
+            }
+        });
+    }
+
+    let info = ObsSourceInfo {
+        id: c"native_alert_player".as_ptr(),
+        source_type: OBS_SOURCE_TYPE_INPUT,
+        output_flags: OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_SRGB,
+        get_name: Some(source_get_name),
+        create: Some(source_create),
+        destroy: Some(source_destroy),
+        get_width: Some(source_get_width),
+        get_height: Some(source_get_height),
+        get_defaults: Some(get_defaults),
+        get_properties: Some(get_properties),
+        update: Some(source_update),
+        video_tick: Some(source_video_tick),
+        video_render: Some(source_video_render),
+        icon_type: 0,
+        version: 0,
+        ..Default::default()
+    };
+
+    unsafe {
+        // Streamlabs obs.dll (v31.1.3) has a different trailing layout in obs_source_info
+        // (icon_type at 296 vs 288 in upstream 31.1.2). Passing offset_of!(filter_video)
+        // guarantees all trailing callbacks/fields (including audio_mix) are zeroed safely.
+        obs_register_source_s(&info, offset_of!(ObsSourceInfo, filter_video));
+    }
+    obs_log(LOG_INFO, "Registered Better Alerts source plugin (WebView2 GPU)");
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_unload() {
+    obs_log(LOG_INFO, "Unloaded Better Alerts source plugin");
+}
+
+#[no_mangle]
+pub extern "C" fn obs_module_post_load() {}
+
+#[no_mangle]
+pub extern "C" fn obs_module_set_locale(_locale: *const c_char) {}
+
+#[no_mangle]
+pub extern "C" fn obs_module_free_locale() {}

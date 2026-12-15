@@ -1,0 +1,298 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+pub const PLUGIN_NAME: &str = "Better Alerts";
+pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "Kurei1/Better-Alerts";
+pub const GITHUB_REPO_URL: &str = "https://github.com/Kurei1/Better-Alerts";
+pub const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/Kurei1/Better-Alerts/releases";
+
+fn default_true() -> bool {
+    true
+}
+
+/// Global settings for Better Alerts persisted in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalPluginSettings {
+    #[serde(default = "default_true")]
+    pub force_gpu: bool,
+    #[serde(default = "default_true")]
+    pub disable_background_throttling: bool,
+    #[serde(default = "default_true")]
+    pub allow_autoplay: bool,
+    #[serde(default)]
+    pub extra_browser_args: String,
+}
+
+impl Default for GlobalPluginSettings {
+    fn default() -> Self {
+        Self {
+            force_gpu: true,
+            disable_background_throttling: true,
+            allow_autoplay: true,
+            extra_browser_args: String::new(),
+        }
+    }
+}
+
+impl GlobalPluginSettings {
+    /// Builds the Chromium/WebView2 command-line argument string from these settings.
+    pub fn build_browser_arguments(&self) -> String {
+        let mut args: Vec<&str> = Vec::new();
+        if self.allow_autoplay {
+            args.push("--autoplay-policy=no-user-gesture-required");
+        }
+        if self.disable_background_throttling {
+            args.push("--disable-background-timer-throttling");
+            args.push("--disable-renderer-backgrounding");
+            args.push("--disable-backgrounding-occluded-windows");
+        }
+        if self.force_gpu {
+            args.push("--ignore-gpu-blocklist");
+        }
+        let extra = self.extra_browser_args.trim();
+        if !extra.is_empty() {
+            args.push(extra);
+        }
+        args.join(" ")
+    }
+}
+
+/// Result returned by [`check_for_updates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        current_version: String,
+        latest_version: String,
+    },
+    UpdateAvailable {
+        current_version: String,
+        latest_version: String,
+        url: String,
+    },
+    Error(String),
+}
+
+pub fn data_dir_path() -> PathBuf {
+    crate::backend_loader::backends_root_dir().join("webview2-gpu")
+}
+
+pub fn userdata_dir_path() -> PathBuf {
+    data_dir_path().join("userdata")
+}
+
+pub fn settings_file_path() -> PathBuf {
+    data_dir_path().join("settings.json")
+}
+
+pub fn load_global_settings() -> GlobalPluginSettings {
+    load_global_settings_from(&settings_file_path())
+}
+
+pub fn load_global_settings_from(path: &PathBuf) -> GlobalPluginSettings {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => GlobalPluginSettings::default(),
+    }
+}
+
+pub fn save_global_settings(settings: &GlobalPluginSettings) -> Result<(), String> {
+    save_global_settings_to(&settings_file_path(), settings)
+}
+
+pub fn save_global_settings_to(
+    path: &PathBuf,
+    settings: &GlobalPluginSettings,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating settings directory {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed serializing settings: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))
+}
+
+pub fn reset_global_settings() -> Result<GlobalPluginSettings, String> {
+    let defaults = GlobalPluginSettings::default();
+    save_global_settings(&defaults)?;
+    Ok(defaults)
+}
+
+/// Deletes WebView2 cache/userdata folders under `userdata_dir_path()` when unlocked.
+pub fn clear_webview2_cache() -> Result<usize, String> {
+    clear_webview2_cache_at(&userdata_dir_path())
+}
+
+pub fn clear_webview2_cache_at(dir: &PathBuf) -> Result<usize, String> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut locked = 0usize;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let res = if p.is_dir() {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+        if res.is_ok() {
+            removed += 1;
+        } else {
+            locked += 1;
+        }
+    }
+    if locked > 0 && removed == 0 {
+        return Err(
+            "Cache files are in use by WebView2; close or restart Streamlabs first.".into(),
+        );
+    }
+    Ok(removed)
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseDto {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+}
+
+pub fn check_for_updates() -> UpdateCheckResult {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return UpdateCheckResult::Error(format!("Runtime init failed: {e}")),
+    };
+
+    rt.block_on(async {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(format!("BetterAlerts/{PLUGIN_VERSION}"))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return UpdateCheckResult::Error(format!("HTTP client error: {e}")),
+        };
+
+        let resp = match client.get(GITHUB_RELEASES_API).send().await {
+            Ok(r) => r,
+            Err(e) => return UpdateCheckResult::Error(format!("Request failed: {e}")),
+        };
+
+        if resp.status().as_u16() == 404 {
+            return UpdateCheckResult::UpToDate {
+                current_version: PLUGIN_VERSION.to_string(),
+                latest_version: PLUGIN_VERSION.to_string(),
+            };
+        }
+        if !resp.status().is_success() {
+            return UpdateCheckResult::Error(format!("GitHub API returned HTTP {}", resp.status()));
+        }
+
+        let release: GithubReleaseDto = match resp.json().await {
+            Ok(dto) => dto,
+            Err(e) => return UpdateCheckResult::Error(format!("Invalid GitHub response: {e}")),
+        };
+
+        let latest_clean = release.tag_name.trim().trim_start_matches('v').to_string();
+        if is_version_newer(&latest_clean, PLUGIN_VERSION) {
+            let url = if release.html_url.trim().is_empty() {
+                GITHUB_RELEASES_PAGE.to_string()
+            } else {
+                release.html_url
+            };
+            UpdateCheckResult::UpdateAvailable {
+                current_version: PLUGIN_VERSION.to_string(),
+                latest_version: latest_clean,
+                url,
+            }
+        } else {
+            UpdateCheckResult::UpToDate {
+                current_version: PLUGIN_VERSION.to_string(),
+                latest_version: latest_clean,
+            }
+        }
+    })
+}
+
+pub fn is_version_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver_triplet(candidate), parse_semver_triplet(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn parse_semver_triplet(s: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let main_part = trimmed.split(['-', '+']).next()?;
+    let mut parts = main_part.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn defaults_enable_all_performance_flags() {
+        let def = GlobalPluginSettings::default();
+        assert!(def.force_gpu);
+        assert!(def.disable_background_throttling);
+        assert!(def.allow_autoplay);
+        assert!(def.extra_browser_args.is_empty());
+
+        let args = def.build_browser_arguments();
+        assert!(args.contains("--autoplay-policy=no-user-gesture-required"));
+        assert!(args.contains("--disable-background-timer-throttling"));
+        assert!(args.contains("--ignore-gpu-blocklist"));
+    }
+
+    #[test]
+    fn save_load_and_reset_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("better_alerts_settings_{nanos}"));
+        let path = dir.join("settings.json");
+
+        let custom = GlobalPluginSettings {
+            force_gpu: false,
+            disable_background_throttling: true,
+            allow_autoplay: false,
+            extra_browser_args: "--mute-audio".into(),
+        };
+        save_global_settings_to(&path, &custom).unwrap();
+        let loaded = load_global_settings_from(&path);
+        assert_eq!(loaded, custom);
+        assert_eq!(
+            loaded.build_browser_arguments(),
+            "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --mute-audio"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_comparison_handles_v_prefix() {
+        assert!(is_version_newer("v0.2.0", "0.1.0"));
+        assert!(is_version_newer("1.0.0", "0.9.9"));
+        assert!(!is_version_newer("v0.1.0", "0.1.0"));
+        assert!(!is_version_newer("0.0.9", "0.1.0"));
+    }
+}

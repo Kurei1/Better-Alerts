@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alert-backend-abi",
+    "crates/alert-engine-core",
+    "crates/alert-engine-host",
+    "crates/backend-test-pattern",
+    "crates/backend-mpv-pro",
+    "crates/backend-webview2-gpu",
+    "crates/alert-harness",
+    "crates/better-alerts-setup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[workspace.dependencies]
+alert-backend-abi = { path = "crates/alert-backend-abi" }
+alert-engine-core = { path = "crates/alert-engine-core" }
+hex = "0.4"
+libloading = "0.8"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

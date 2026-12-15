@@ -1,0 +1,21 @@
+[package]
+name = "alert-engine-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alert-backend-abi.workspace = true
+futures-util = "0.3"
+hex.workspace = true
+libloading.workspace = true
+once_cell = "1"
+parking_lot.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
