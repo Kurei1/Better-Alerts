@@ -45,13 +45,10 @@ async fn main() {
             verify_slobs_patch(&asar)
         }
         "verify-client" => verify_client().await,
-        "verify-tikfinity" => {
-            let url = args
-                .get(2)
-                .cloned()
-                .unwrap_or_else(|| "https://widgets.tikfinity.com/JGFspy36A4".to_string());
-            verify_tikfinity(&url).await
-        }
+        "verify-tikfinity" => match args.get(2) {
+            Some(url) => verify_tikfinity(url).await,
+            None => Err("Usage: alert-harness verify-tikfinity <widget_url>".to_string()),
+        },
         "mock-server" => {
             let port = parse_port(&args).unwrap_or(8765);
             let auto = args.iter().any(|a| a == "--auto");

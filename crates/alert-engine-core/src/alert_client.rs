@@ -147,7 +147,7 @@ impl Drop for AlertClient {
 }
 
 /// Masks sensitive query parameters (`token`, `key`, `secret`, `auth`, `cid`, `password`, `sig`, `jwt`)
-/// and TikFinity screen tokens in path (`/JGFspy36A4`).
+/// and TikFinity screen tokens in path (`/<token>`).
 pub fn mask_url_secrets(raw_url: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw_url.trim()) else {
         return "<invalid-url>".to_string();
@@ -609,7 +609,7 @@ impl TikFinityBootstrap {
     }
 }
 
-/// Detects TikFinity screen/widget token URLs such as `https://widgets.tikfinity.com/JGFspy36A4`.
+/// Detects TikFinity screen/widget token URLs such as `https://widgets.tikfinity.com/<token>`.
 pub fn extract_tikfinity_screen_token(url: &Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -1015,14 +1015,14 @@ mod tests {
         assert!(!masked.contains("supersecret"));
         assert!(!masked.contains("991"));
 
-        let tf_masked = mask_url_secrets("https://widgets.tikfinity.com/JGFspy36A4");
+        let tf_masked = mask_url_secrets("https://widgets.tikfinity.com/EXAMPLE1234");
         assert_eq!(tf_masked, "https://widgets.tikfinity.com/***");
     }
 
     #[test]
     fn extracts_tikfinity_token() {
-        let u = Url::parse("https://widgets.tikfinity.com/JGFspy36A4").unwrap();
-        assert_eq!(extract_tikfinity_screen_token(&u).as_deref(), Some("JGFspy36A4"));
+        let u = Url::parse("https://widgets.tikfinity.com/EXAMPLE1234").unwrap();
+        assert_eq!(extract_tikfinity_screen_token(&u).as_deref(), Some("EXAMPLE1234"));
 
         let other = Url::parse("https://example.com/events").unwrap();
         assert!(extract_tikfinity_screen_token(&other).is_none());
