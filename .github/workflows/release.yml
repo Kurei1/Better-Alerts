@@ -1,0 +1,56 @@
+name: Build & Release Better Alerts
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Release (Locked)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run workspace release unit tests (locked)
+        shell: pwsh
+        run: cargo test --workspace --release --locked
+
+      - name: Build release DLLs, standalone setup, and SHA-256 checksum
+        shell: pwsh
+        run: |
+          .\scripts\build-release.ps1
+          Get-Content ".\to share\BetterAlerts-Setup.exe.sha256"
+
+      - name: Upload installer and SHA-256 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterAlerts-Setup-windows-x64
+          path: |
+            to share/BetterAlerts-Setup.exe
+            to share/BetterAlerts-Setup.exe.sha256
+
+      - name: Publish assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            to share/BetterAlerts-Setup.exe
+            to share/BetterAlerts-Setup.exe.sha256
+          generate_release_notes: false
