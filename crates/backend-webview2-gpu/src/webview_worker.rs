@@ -1,23 +1,28 @@
 use crate::d3d11_surface::D3d11SharedSurface;
+use crate::media_cache::{is_cacheable_media_url, MediaCache};
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_8,
     ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2NavigationCompletedEventArgs,
-    ICoreWebView2WebMessageReceivedEventArgs, COREWEBVIEW2_COLOR,
+    ICoreWebView2WebMessageReceivedEventArgs, ICoreWebView2WebResourceRequestedEventArgs,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Error as WinError, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 use windows::Foundation::Numerics::Vector2;
@@ -30,14 +35,15 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::SizeInt32;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -98,15 +104,42 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
 
   var cfg = { mode: 'passthrough', listening: false, signatures: [] };
   var sigSet = new Set();
+  var hasMediaRules = false;
+  var hasEventRules = false;
   var lastCaptureMs = 0;
   var isSuppressed = false;
+  var childDrivesSuppression = false;
   var allowWindowUntil = 0;
   var excludeGraceUntil = 0;
   var activeAllowedEls = new Set();
   var activeExcludedEls = new Set();
 
+  function isMediaSignature(sig) {
+    return typeof sig === 'string' && (sig.indexOf('media:') === 0 || sig.indexOf('media=') === 0);
+  }
+
   function refreshSigSet() {
-    sigSet = new Set(Array.isArray(cfg.signatures) ? cfg.signatures : []);
+    var list = Array.isArray(cfg.signatures) ? cfg.signatures : [];
+    sigSet = new Set(list);
+    hasMediaRules = false;
+    hasEventRules = false;
+    for (var i = 0; i < list.length; i++) {
+      if (isMediaSignature(list[i])) {
+        hasMediaRules = true;
+      } else if (list[i]) {
+        hasEventRules = true;
+      }
+    }
+  }
+
+  function hasMatchingEventSig(fp) {
+    if (!fp) return false;
+    if (sigSet.has(fp.signature)) return true;
+    return Boolean(fp.rawSignature && sigSet.has(fp.rawSignature));
+  }
+
+  function hasMatchingMediaSig(fname) {
+    return sigSet.has('media:' + fname) || sigSet.has('media=' + fname);
   }
 
   function postAudioSuppress(suppressed) {
@@ -141,8 +174,11 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
   }
 
   function refreshSuppressionState() {
-    if (cfg.mode === 'passthrough' || cfg.listening) {
+    if (cfg.mode === 'passthrough' || cfg.listening || !hasMediaRules) {
       setPageSuppressed(false);
+      return;
+    }
+    if (childDrivesSuppression) {
       return;
     }
     var now = Date.now();
@@ -176,9 +212,11 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       signatures: Array.isArray(next.signatures) ? next.signatures : []
     };
     refreshSigSet();
-    if (cfg.mode === 'passthrough' || cfg.listening) {
+    if (cfg.mode === 'passthrough' || cfg.listening || !hasMediaRules) {
+      childDrivesSuppression = false;
       activeAllowedEls.clear();
       activeExcludedEls.clear();
+      allowWindowUntil = 0;
       excludeGraceUntil = 0;
     }
     refreshSuppressionState();
@@ -192,11 +230,18 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       window.__baSetFilter(d.__ba_set_filter);
       return;
     }
+    if (d.__ba_req_filter && window.top === window && ev.source) {
+      try { ev.source.postMessage({ __ba_set_filter: cfg }, '*'); } catch (_) {}
+      return;
+    }
     if (typeof d.__ba_suppress_audio_fwd === 'boolean' && window.top === window) {
-      postAudioSuppress(d.__ba_suppress_audio_fwd);
+      childDrivesSuppression = true;
+      setPageSuppressed(d.__ba_suppress_audio_fwd);
       return;
     }
     if (d.__ba_capture_fwd && window.top === window && window.chrome && window.chrome.webview) {
+      cfg.listening = false;
+      setPageSuppressed(false);
       try {
         window.chrome.webview.postMessage(JSON.stringify({
           __ba_captured: true,
@@ -301,7 +346,6 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
 
     var kv = Object.create(null);
     var mediaFiles = [];
-    var fallbackPairs = [];
 
     function walk(node, parentKey, depth) {
       if (depth > 6 || node === null || node === undefined) return;
@@ -362,8 +406,6 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
             if (!kv[kl]) kv[kl] = vs.slice(0, 64);
           } else if (kl === 'name' && IDENTITY_PARENTS.has(parentKey)) {
             if (!kv[parentKey + '_name']) kv[parentKey + '_name'] = vs.slice(0, 64);
-          } else if (vs.length <= 48 && vs.indexOf('\n') === -1 && fallbackPairs.length < 6) {
-            fallbackPairs.push(kl + '=' + vs.slice(0, 48));
           }
         } else if (typeof v === 'number' || typeof v === 'boolean') {
           if (PRIORITY_KEYS.indexOf(kl) !== -1) {
@@ -400,10 +442,6 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     if (mediaFiles.length > 0) {
       parts.push('media=' + mediaFiles.slice().sort().join(','));
     }
-    if (parts.length === 0 && fallbackPairs.length > 0) {
-      fallbackPairs.sort();
-      parts = fallbackPairs.slice(0, 3);
-    }
     if (parts.length === 0) return null;
 
     var signature = parts.join('|').slice(0, 320);
@@ -425,14 +463,17 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     }
     label = String(label).replace(/\s+/g, ' ').trim().slice(0, 48);
     if (!label) label = signature.slice(0, 48);
-    return { signature: signature, label: label };
+    return { signature: 'evt:' + signature, rawSignature: signature, label: label };
   }
 
   function emitCaptured(fp) {
     cfg.listening = false;
     lastCaptureMs = Date.now();
-    sigSet.add(fp.signature);
-    allowWindowUntil = Date.now() + 8000;
+    if (!Array.isArray(cfg.signatures)) cfg.signatures = [];
+    if (cfg.signatures.indexOf(fp.signature) === -1) cfg.signatures.push(fp.signature);
+    refreshSigSet();
+    activeExcludedEls.clear();
+    excludeGraceUntil = 0;
     setPageSuppressed(false);
     try {
       if (window.top === window && window.chrome && window.chrome.webview) {
@@ -454,15 +495,18 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       return true;
     }
     if (cfg.mode === 'allow_only') {
-      var ok = sigSet.has(fp.signature);
-      if (ok) {
+      if (!hasEventRules) {
+        return true;
+      }
+      var ok = hasMatchingEventSig(fp);
+      if (ok && hasMediaRules) {
         allowWindowUntil = Date.now() + 8000;
         refreshSuppressionState();
       }
       return ok;
     }
     if (cfg.mode === 'exclude') {
-      return !sigSet.has(fp.signature);
+      return !hasMatchingEventSig(fp);
     }
     return true;
   }
@@ -544,60 +588,15 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     }
   }
 
-  // Fallback for Socket.IO HTTP polling / long-poll JSON endpoints.
-  if (window.XMLHttpRequest && XMLHttpRequest.prototype && !XMLHttpRequest.prototype.__baPatchedXhr) {
-    XMLHttpRequest.prototype.__baPatchedXhr = true;
-    var origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.send = function () {
-      this.addEventListener('readystatechange', function () {
-        if (this.readyState === 4 && this.status === 200) {
-          if (cfg.listening || cfg.mode !== 'passthrough') {
-            try {
-              if (!this.responseType || this.responseType === '' || this.responseType === 'text') {
-                handleIncomingData(this.responseText);
-              }
-            } catch (_) {}
-          }
-        }
-      });
-      return origSend.apply(this, arguments);
-    };
-  }
-
   // Fallback for widgets triggering media elements directly without WS JSON.
   if (window.HTMLMediaElement && HTMLMediaElement.prototype && !HTMLMediaElement.prototype.__baPatchedPlay) {
     HTMLMediaElement.prototype.__baPatchedPlay = true;
     var origMediaPlay = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
-      try {
-        var blocked = handleDomMediaNode(this, true);
-        if (blocked) {
-          return Promise.resolve();
-        }
-      } catch (_) {}
-      return origMediaPlay.apply(this, arguments);
-    };
-  }
-
-  // Fallback for widgets fetching events over fetch().
-  if (typeof window.fetch === 'function' && !window.__baPatchedFetch) {
-    window.__baPatchedFetch = true;
-    var origFetch = window.fetch;
-    window.fetch = function () {
-      var p = origFetch.apply(this, arguments);
-      if (cfg.listening) {
-        p.then(function (resp) {
-          try {
-            if (!resp || !resp.ok) return;
-            var ct = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
-            if (ct.indexOf('json') === -1 && ct.indexOf('text') === -1) return;
-            resp.clone().text().then(function (txt) {
-              if (cfg.listening && txt) handleIncomingData(txt);
-            }).catch(function () {});
-          } catch (_) {}
-        }).catch(function () {});
+      if (cfg.listening || hasMediaRules) {
+        try { handleDomMediaNode(this); } catch (_) {}
       }
-      return p;
+      return origMediaPlay.apply(this, arguments);
     };
   }
 
@@ -607,12 +606,16 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     el.addEventListener('ended', function () {
       if (isExcluded) {
         activeExcludedEls.delete(el);
-        excludeGraceUntil = Date.now() + 1200;
+        if (activeExcludedEls.size === 0) {
+          excludeGraceUntil = Date.now() + 250;
+        }
       } else {
         activeAllowedEls.delete(el);
-        allowWindowUntil = Date.now() + 1200;
+        if (activeAllowedEls.size === 0) {
+          allowWindowUntil = Date.now() + 250;
+        }
       }
-      setTimeout(refreshSuppressionState, 1250);
+      setTimeout(refreshSuppressionState, 280);
     });
   }
 
@@ -629,10 +632,13 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
   }
 
   setInterval(function () {
-    if (activeAllowedEls.size === 0 && activeExcludedEls.size === 0 && cfg.mode !== 'allow_only') {
-      if (isSuppressed && Date.now() >= excludeGraceUntil) {
-        refreshSuppressionState();
-      }
+    if (!hasMediaRules || cfg.listening || cfg.mode === 'passthrough') {
+      if (isSuppressed) refreshSuppressionState();
+      return;
+    }
+    var hadExcluded = activeExcludedEls.size > 0;
+    var hadAllowed = activeAllowedEls.size > 0;
+    if (!hadAllowed && !hadExcluded && !isSuppressed && cfg.mode !== 'allow_only') {
       return;
     }
     activeAllowedEls.forEach(function (el) {
@@ -641,87 +647,77 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     activeExcludedEls.forEach(function (el) {
       if (!isElementStillActive(el)) activeExcludedEls.delete(el);
     });
+    if (hadExcluded && activeExcludedEls.size === 0) {
+      excludeGraceUntil = Math.min(excludeGraceUntil, Date.now() + 250);
+    }
+    if (hadAllowed && activeAllowedEls.size === 0) {
+      allowWindowUntil = Math.min(allowWindowUntil, Date.now() + 250);
+    }
     refreshSuppressionState();
   }, 350);
 
   // Universal DOM fallback for alerts playing <video>/<audio>/<img> animations directly.
-  function handleDomMediaNode(el, fromPlayEvent) {
+  function handleDomMediaNode(el) {
     try {
-      if (!el || !el.tagName) return false;
+      if (!cfg.listening && !hasMediaRules) return;
+      if (!el || !el.tagName) return;
       var tag = el.tagName.toUpperCase();
       if (tag === 'SOURCE' && el.parentElement) {
-        return handleDomMediaNode(el.parentElement, fromPlayEvent);
+        handleDomMediaNode(el.parentElement);
+        return;
       }
-      if (tag !== 'VIDEO' && tag !== 'AUDIO' && tag !== 'IMG') return false;
+      if (tag !== 'VIDEO' && tag !== 'AUDIO' && tag !== 'IMG') return;
       var src = el.currentSrc || el.src || (el.getAttribute && el.getAttribute('src')) || '';
       var mm = src.match(MEDIA_RE);
-      if (!mm || !mm[1]) return false;
+      if (!mm || !mm[1]) return;
       var fname = mm[1].toLowerCase();
-      var mediaSig = 'media=' + fname;
+      var mediaSig = 'media:' + fname;
       if (cfg.listening && (Date.now() - lastCaptureMs > 1500)) {
         emitCaptured({ signature: mediaSig, label: fname });
-        activeAllowedEls.add(el);
-        watchMediaEnd(el, false);
-        refreshSuppressionState();
-        return false;
+        return;
       }
+      if (!hasMediaRules) return;
       if (cfg.mode === 'allow_only') {
-        if (sigSet.has(mediaSig)) {
+        if (hasMatchingMediaSig(fname)) {
           activeAllowedEls.add(el);
-          if ('muted' in el) el.muted = false;
           watchMediaEnd(el, false);
           refreshSuppressionState();
-          return false;
         }
-        try {
-          if ('muted' in el) el.muted = true;
-          if ('pause' in el && fromPlayEvent) el.pause();
-        } catch (_) {}
-        refreshSuppressionState();
-        return true;
+        return;
       }
       if (cfg.mode === 'exclude') {
-        if (sigSet.has(mediaSig)) {
+        if (hasMatchingMediaSig(fname)) {
           activeExcludedEls.add(el);
           excludeGraceUntil = Date.now() + 8000;
           watchMediaEnd(el, true);
-          try {
-            if ('muted' in el) el.muted = true;
-            if ('pause' in el && fromPlayEvent) el.pause();
-          } catch (_) {}
-          refreshSuppressionState();
-          return true;
-        } else {
-          activeExcludedEls.clear();
-          excludeGraceUntil = 0;
           refreshSuppressionState();
         }
+        return;
       }
     } catch (_) {}
-    return false;
   }
 
   document.addEventListener('play', function (ev) {
-    if (cfg.listening || cfg.mode !== 'passthrough') {
-      handleDomMediaNode(ev && ev.target, true);
+    if (cfg.listening || hasMediaRules) {
+      handleDomMediaNode(ev && ev.target);
     }
   }, true);
 
   try {
     var obs = new MutationObserver(function (mutations) {
-      if (!cfg.listening && cfg.mode === 'passthrough') return;
+      if (!cfg.listening && !hasMediaRules) return;
       for (var mi = 0; mi < mutations.length; mi++) {
         var mut = mutations[mi];
         if (mut.type === 'attributes') {
-          handleDomMediaNode(mut.target, false);
+          handleDomMediaNode(mut.target);
         } else if (mut.addedNodes) {
           for (var ai = 0; ai < mut.addedNodes.length; ai++) {
             var n = mut.addedNodes[ai];
-            handleDomMediaNode(n, false);
+            handleDomMediaNode(n);
             if (n && n.querySelectorAll) {
               var nested = n.querySelectorAll('video,audio,img,source');
               for (var ni = 0; ni < nested.length; ni++) {
-                handleDomMediaNode(nested[ni], false);
+                handleDomMediaNode(nested[ni]);
               }
             }
           }
@@ -746,6 +742,15 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       });
     }
   } catch (_) {}
+
+  if (window.top && window.top !== window) {
+    var reqFilter = function () {
+      try { window.top.postMessage({ __ba_req_filter: true }, '*'); } catch (_) {}
+    };
+    reqFilter();
+    window.addEventListener('DOMContentLoaded', reqFilter);
+    window.addEventListener('load', reqFilter);
+  }
 
   patchMessageTarget(window.WebSocket);
   patchMessageTarget(window.EventSource);
@@ -1192,6 +1197,7 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                     Some("ICoreWebView2Environment3 unavailable".to_string());
                 return Ok(());
             };
+            let env_for_ctrl = env.clone();
 
             let hwnd = sta_ref.borrow().hwnd;
             let sta_weak2 = Rc::downgrade(&sta_ref);
@@ -1322,6 +1328,130 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                 let mut nav_token = std::mem::zeroed();
                                 let _ = wv.add_NavigationCompleted(&nav_handler, &mut nav_token);
 
+                                let sta_fnav_weak = Rc::downgrade(&sta_ref2);
+                                let fnav_handler = NavigationCompletedEventHandler::create(
+                                    Box::new(
+                                        move |_sender,
+                                              _args: Option<
+                                            ICoreWebView2NavigationCompletedEventArgs,
+                                        >| {
+                                            if let Some(sr) = sta_fnav_weak.upgrade() {
+                                                let mut st = sr.borrow_mut();
+                                                if let Some(cfg_json) =
+                                                    st.pending_filter_json.clone()
+                                                {
+                                                    st.apply_filter_json(cfg_json);
+                                                }
+                                            }
+                                            Ok(())
+                                        },
+                                    ),
+                                );
+                                let mut fnav_token = std::mem::zeroed();
+                                let _ = wv.add_FrameNavigationCompleted(
+                                    &fnav_handler,
+                                    &mut fnav_token,
+                                );
+
+                                for ctx in [
+                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                                ] {
+                                    let _ = wv.AddWebResourceRequestedFilter(w!("https://*"), ctx);
+                                    let _ = wv.AddWebResourceRequestedFilter(w!("http://*"), ctx);
+                                }
+
+                                let cache = Arc::clone(shared_media_cache());
+                                let env_wres = env_for_ctrl.clone();
+                                let wres_handler = WebResourceRequestedEventHandler::create(
+                                    Box::new(
+                                        move |_sender,
+                                              args: Option<
+                                            ICoreWebView2WebResourceRequestedEventArgs,
+                                        >| {
+                                            let Some(args) = args else {
+                                                return Ok(());
+                                            };
+                                            let Ok(req) = args.Request() else {
+                                                return Ok(());
+                                            };
+                                            let mut method_pw = PWSTR::null();
+                                            if req.Method(&mut method_pw).is_err() {
+                                                return Ok(());
+                                            }
+                                            let method = take_pwstr(method_pw);
+                                            if !method.eq_ignore_ascii_case("GET") {
+                                                return Ok(());
+                                            }
+                                            let mut uri_pw = PWSTR::null();
+                                            if req.Uri(&mut uri_pw).is_err() {
+                                                return Ok(());
+                                            }
+                                            let uri = take_pwstr(uri_pw);
+                                            let mut ctx = Default::default();
+                                            let _ = args.ResourceContext(&mut ctx);
+                                            let is_media_ctx =
+                                                ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
+                                            if !is_cacheable_media_url(&uri, is_media_ctx) {
+                                                return Ok(());
+                                            }
+
+                                            let mut range_opt: Option<String> = None;
+                                            let mut origin_opt: Option<String> = None;
+                                            if let Ok(headers) = req.Headers() {
+                                                let mut r_pw = PWSTR::null();
+                                                if headers.GetHeader(w!("Range"), &mut r_pw).is_ok()
+                                                {
+                                                    let r = take_pwstr(r_pw);
+                                                    if !r.is_empty() {
+                                                        range_opt = Some(r);
+                                                    }
+                                                }
+                                                let mut o_pw = PWSTR::null();
+                                                if headers.GetHeader(w!("Origin"), &mut o_pw).is_ok()
+                                                {
+                                                    let o = take_pwstr(o_pw);
+                                                    if !o.is_empty() {
+                                                        origin_opt = Some(o);
+                                                    }
+                                                }
+                                            }
+
+                                            if let Some(cached) = cache.try_serve(
+                                                &uri,
+                                                range_opt.as_deref(),
+                                                origin_opt.as_deref(),
+                                            ) {
+                                                if let Some(stream) =
+                                                    SHCreateMemStream(Some(&cached.body))
+                                                {
+                                                    let reason_h = HSTRING::from(cached.reason);
+                                                    let headers_h = HSTRING::from(
+                                                        cached.headers.trim_end(),
+                                                    );
+                                                    if let Ok(resp) = env_wres
+                                                        .CreateWebResourceResponse(
+                                                            &stream,
+                                                            cached.status_code,
+                                                            &reason_h,
+                                                            &headers_h,
+                                                        )
+                                                    {
+                                                        let _ = args.SetResponse(&resp);
+                                                    }
+                                                }
+                                            } else {
+                                                cache.enqueue_background_download(uri);
+                                            }
+                                            Ok(())
+                                        },
+                                    ),
+                                );
+                                let mut wres_token = std::mem::zeroed();
+                                let _ = wv.add_WebResourceRequested(&wres_handler, &mut wres_token);
+
                                 let sta_script_weak = Rc::downgrade(&sta_ref2);
                                 let script_handler =
                                     AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
@@ -1414,36 +1544,62 @@ fn user_data_dir() -> PathBuf {
     current_backend_dir().join("userdata")
 }
 
-fn load_browser_args_from_settings() -> String {
+unsafe fn take_pwstr(pw: PWSTR) -> String {
+    if pw.is_null() {
+        return String::new();
+    }
+    let s = pw.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(pw.0 as *const _));
+    s
+}
+
+static SHARED_MEDIA_CACHE: OnceLock<Arc<MediaCache>> = OnceLock::new();
+
+fn shared_media_cache() -> &'static Arc<MediaCache> {
+    SHARED_MEDIA_CACHE.get_or_init(|| {
+        let enabled = load_media_cache_enabled_from_settings();
+        MediaCache::new(current_backend_dir().join("media-cache"), enabled)
+    })
+}
+
+fn read_settings_json() -> Option<serde_json::Value> {
     let backend_dir = current_backend_dir();
     let parent_settings = backend_dir
         .parent()
         .map(|p| p.join("settings.json"))
         .filter(|p| p.is_file());
     let settings_path = parent_settings.unwrap_or_else(|| backend_dir.join("settings.json"));
+    let raw = std::fs::read_to_string(&settings_path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&raw).ok()
+}
 
+fn load_media_cache_enabled_from_settings() -> bool {
+    read_settings_json()
+        .and_then(|val| val.get("enable_media_cache").and_then(|v| v.as_bool()))
+        .unwrap_or(true)
+}
+
+fn load_browser_args_from_settings() -> String {
     let mut force_gpu = true;
     let mut disable_bg = true;
     let mut allow_autoplay = true;
     let mut extra = String::new();
 
-    if let Ok(raw) = std::fs::read_to_string(&settings_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(b) = val.get("force_gpu").and_then(|v| v.as_bool()) {
-                force_gpu = b;
-            }
-            if let Some(b) = val
-                .get("disable_background_throttling")
-                .and_then(|v| v.as_bool())
-            {
-                disable_bg = b;
-            }
-            if let Some(b) = val.get("allow_autoplay").and_then(|v| v.as_bool()) {
-                allow_autoplay = b;
-            }
-            if let Some(s) = val.get("extra_browser_args").and_then(|v| v.as_str()) {
-                extra = s.trim().to_string();
-            }
+    if let Some(val) = read_settings_json() {
+        if let Some(b) = val.get("force_gpu").and_then(|v| v.as_bool()) {
+            force_gpu = b;
+        }
+        if let Some(b) = val
+            .get("disable_background_throttling")
+            .and_then(|v| v.as_bool())
+        {
+            disable_bg = b;
+        }
+        if let Some(b) = val.get("allow_autoplay").and_then(|v| v.as_bool()) {
+            allow_autoplay = b;
+        }
+        if let Some(s) = val.get("extra_browser_args").and_then(|v| v.as_str()) {
+            extra = s.trim().to_string();
         }
     }
 

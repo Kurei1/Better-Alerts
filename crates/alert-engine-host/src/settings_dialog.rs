@@ -2,7 +2,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alert_engine_core::plugin_settings::{
-    app_root_dir, check_for_updates, clear_webview2_cache_for, load_global_settings_for,
+    app_root_dir, check_for_updates, clear_media_cache_at, clear_webview2_cache_for,
+    load_global_settings_for, media_cache_dir_path_for, media_cache_stats_for,
     reset_global_settings_for, save_global_settings_for, GlobalPluginSettings, HostApp,
     UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
@@ -107,10 +108,20 @@ struct DialogState {
 
 impl DialogState {
     fn new(host_app: HostApp, hicon: HICON) -> Self {
+        let (count, bytes) = media_cache_stats_for(host_app);
+        let status_text = if count > 0 {
+            let mb = (bytes as f64) / (1024.0 * 1024.0);
+            format!(
+                "Ready — {} settings loaded ({count} cached media files, {mb:.1} MB).",
+                host_app.display_name()
+            )
+        } else {
+            format!("Ready — {} settings loaded cleanly.", host_app.display_name())
+        };
         Self {
             host_app,
             settings: load_global_settings_for(host_app),
-            status_text: format!("Ready — {} settings loaded cleanly.", host_app.display_name()),
+            status_text,
             status_tone: StatusTone::Info,
             hicon,
             font_title: make_font(20, FW_BOLD.0 as i32),
@@ -928,18 +939,50 @@ unsafe extern "system" fn dialog_wnd_proc(
                     }
                     Err(e) => set_status(hwnd, state, e, StatusTone::Error),
                 },
-                IDC_BTN_CLEAR_CACHE => match clear_webview2_cache_for(state.host_app) {
-                    Ok(count) => set_status(
-                        hwnd,
-                        state,
-                        format!(
-                            "Cleared {count} {} cache entries.",
-                            state.host_app.display_name()
-                        ),
-                        StatusTone::Success,
-                    ),
-                    Err(e) => set_status(hwnd, state, e, StatusTone::Error),
-                },
+                IDC_BTN_CLEAR_CACHE => {
+                    let (media_files, media_bytes) = media_cache_stats_for(state.host_app);
+                    let _ = clear_media_cache_at(&media_cache_dir_path_for(state.host_app));
+                    match clear_webview2_cache_for(state.host_app) {
+                        Ok(count) => {
+                            let mb = (media_bytes as f64) / (1024.0 * 1024.0);
+                            if media_files > 0 {
+                                set_status(
+                                    hwnd,
+                                    state,
+                                    format!(
+                                        "Cleared {media_files} cached media file(s) ({mb:.1} MB) and browser cache."
+                                    ),
+                                    StatusTone::Success,
+                                );
+                            } else {
+                                set_status(
+                                    hwnd,
+                                    state,
+                                    format!(
+                                        "Cleared {count} {} cache entries.",
+                                        state.host_app.display_name()
+                                    ),
+                                    StatusTone::Success,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if media_files > 0 {
+                                let mb = (media_bytes as f64) / (1024.0 * 1024.0);
+                                set_status(
+                                    hwnd,
+                                    state,
+                                    format!(
+                                        "Cleared {media_files} cached media file(s) ({mb:.1} MB). (WebView2 cache in use.)"
+                                    ),
+                                    StatusTone::Success,
+                                );
+                            } else {
+                                set_status(hwnd, state, e, StatusTone::Error);
+                            }
+                        }
+                    }
+                }
                 IDC_BTN_CHECK_UPDATE => {
                     set_status(
                         hwnd,

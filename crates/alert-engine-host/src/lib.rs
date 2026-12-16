@@ -414,7 +414,11 @@ impl AlertSourceState {
             if !special_mode {
                 r.listening = false;
             }
-            if is_initial {
+            if is_initial
+                || (r.captured_rules.is_empty()
+                    && !rules_raw.trim().is_empty()
+                    && rules_raw.trim() != "[]")
+            {
                 r.captured_rules = parse_rules_json(&rules_raw);
             }
             (

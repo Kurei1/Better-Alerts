@@ -12,6 +12,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **Persistent Per-App Local Media Cache:** Background WinHTTP downloader streams remote alert media (`http://`/`https://` video, audio, and animated images) to `%APPDATA%\better-alerts\<streamlabs|obs>\webview2-gpu\media-cache\` so subsequent triggers load offline from disk with full `200 OK` / `206 Partial Content` byte-range and CORS headers, even if the first trigger had slow internet.
+- **Media Cache Status & Instant Clearing:** **Open Plugin Settings** displays the number and size of cached media files, and **Clear Cache** removes cached media immediately without waiting for app restart.
+
+### Changed
+- **Namespace-Separated Alert Routing (`evt:` vs `media:`):** Event-filtered layers (WebSocket / EventSource) skip DOM mutation/media observation completely for zero timer/DOM overhead, while DOM media layers suppress visuals and host audio uniformly without calling `el.pause()`.
+
+### Fixed
+- **Spurious Alert Captures & Blackout:** Removed `fetch()`/`XMLHttpRequest` hooks and generic JSON `fallbackPairs` fingerprinting that could capture widget metadata JSON and break Special/Normal layer playback.
+- **Startup Synchronization & Late Iframes:** Hydrated `captured_alert_rules_json` on deferred `source_update`, hooked `FrameNavigationCompleted` + `__ba_req_filter` for dynamically loaded `<iframe>`s, and added `childDrivesSuppression` so `window.top` does not override iframe media visibility.
+
+---
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

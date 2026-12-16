@@ -29,6 +29,8 @@ pub struct GlobalPluginSettings {
     pub disable_background_throttling: bool,
     #[serde(default = "default_true")]
     pub allow_autoplay: bool,
+    #[serde(default = "default_true")]
+    pub enable_media_cache: bool,
     #[serde(default)]
     pub extra_browser_args: String,
 }
@@ -39,6 +41,7 @@ impl Default for GlobalPluginSettings {
             force_gpu: true,
             disable_background_throttling: true,
             allow_autoplay: true,
+            enable_media_cache: true,
             extra_browser_args: String::new(),
         }
     }
@@ -186,6 +189,56 @@ pub fn userdata_dir_path_for(app: HostApp) -> PathBuf {
     backend_dir_path_for(app).join("userdata")
 }
 
+pub fn media_cache_dir_path_for(app: HostApp) -> PathBuf {
+    backend_dir_path_for(app).join("media-cache")
+}
+
+pub fn media_cache_stats_at(dir: &Path) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+            if let Ok(meta) = entry.metadata() {
+                count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, total_bytes)
+}
+
+pub fn media_cache_stats_for(app: HostApp) -> (usize, u64) {
+    media_cache_stats_at(&media_cache_dir_path_for(app))
+}
+
+pub fn clear_media_cache_at(dir: &Path) -> Result<(usize, u64), String> {
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
+    let mut removed_bins = 0usize;
+    let mut freed_bytes = 0u64;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let is_bin = p.extension().and_then(|e| e.to_str()) == Some("bin");
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&p).is_ok() && is_bin {
+                removed_bins += 1;
+                freed_bytes = freed_bytes.saturating_add(len);
+            }
+        } else if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+    Ok((removed_bins, freed_bytes))
+}
+
 pub fn settings_file_path_for(app: HostApp) -> PathBuf {
     app_root_dir(app).join("settings.json")
 }
@@ -273,9 +326,19 @@ pub fn reset_global_settings() -> Result<GlobalPluginSettings, String> {
     reset_global_settings_for(HostApp::Streamlabs)
 }
 
-/// Deletes WebView2 cache/userdata folders for `app` when unlocked.
+/// Deletes local media cache and WebView2 cache/userdata folders for `app`.
 pub fn clear_webview2_cache_for(app: HostApp) -> Result<usize, String> {
-    clear_webview2_cache_at(&userdata_dir_path_for(app))
+    let (media_removed, _) = clear_media_cache_at(&media_cache_dir_path_for(app))?;
+    match clear_webview2_cache_at(&userdata_dir_path_for(app)) {
+        Ok(wv_removed) => Ok(media_removed + wv_removed),
+        Err(e) => {
+            if media_removed > 0 {
+                Ok(media_removed)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Deletes WebView2 cache/userdata folders under `userdata_dir_path()` when unlocked.
@@ -440,6 +503,7 @@ mod tests {
         assert!(def.force_gpu);
         assert!(def.disable_background_throttling);
         assert!(def.allow_autoplay);
+        assert!(def.enable_media_cache);
         assert!(def.extra_browser_args.is_empty());
 
         let args = def.build_browser_arguments();
@@ -461,6 +525,7 @@ mod tests {
             force_gpu: false,
             disable_background_throttling: true,
             allow_autoplay: false,
+            enable_media_cache: false,
             extra_browser_args: "--mute-audio".into(),
         };
         save_global_settings_to(&path, &custom).unwrap();
@@ -513,5 +578,26 @@ mod tests {
         assert_ne!(slobs_cfg, obs_cfg);
         assert!(slobs_cfg.to_string_lossy().contains("streamlabs"));
         assert!(obs_cfg.to_string_lossy().contains("obs"));
+    }
+
+    #[test]
+    fn media_cache_stats_and_clear_work() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("better_alerts_mcache_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aaa.bin"), vec![1u8; 2048]).unwrap();
+        fs::write(dir.join("aaa.meta"), b"video/mp4").unwrap();
+        fs::write(dir.join("bbb.bin"), vec![2u8; 1024]).unwrap();
+        fs::write(dir.join("ccc.tmp.1"), vec![3u8; 512]).unwrap();
+
+        assert_eq!(media_cache_stats_at(&dir), (2, 3072));
+        let (removed, freed) = clear_media_cache_at(&dir).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 3072);
+        assert_eq!(media_cache_stats_at(&dir), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

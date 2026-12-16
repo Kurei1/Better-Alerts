@@ -1,4 +1,5 @@
 pub mod d3d11_surface;
+pub mod media_cache;
 pub mod webview_worker;
 
 use alert_backend_abi::{
@@ -156,7 +157,7 @@ extern "C" fn abi_get_capabilities(
     let mut caps = AlertBackendCapabilities::default();
     write_c_buf(&mut caps.id, "webview2-gpu");
     write_c_buf(&mut caps.display_name, "Edge WebView2 GPU (100% Web Fidelity)");
-    write_c_buf(&mut caps.version, "0.1.0");
+    write_c_buf(&mut caps.version, env!("CARGO_PKG_VERSION"));
     write_c_buf(&mut caps.supported_codecs, "html5,css3,webgl,vp9-alpha,h264,hevc,tts");
 
     let (ready, status) = if !inst.is_null() {

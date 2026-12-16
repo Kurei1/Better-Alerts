@@ -9,8 +9,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 alert-backend-abi.workspace = true
+hex.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 webview2-com = "0.34"
 windows = { version = "0.58", features = [
     "Foundation",
@@ -27,10 +29,12 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
