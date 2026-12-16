@@ -39,8 +39,8 @@ Everything renders locally on your GPU via **Microsoft Edge WebView2** + **Direc
 1. Download the latest **`BetterAlerts-Setup.exe`** from [GitHub Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
 2. Double-click **`BetterAlerts-Setup.exe`** (accept the Windows Administrator UAC prompt).
 3. Choose **Streamlabs Desktop** or **OBS Studio** at the top (smartly remembers your installed/last-used target) and verify the auto-detected folder.
-4. Click **Install / Repair**.
-5. Open Streamlabs Desktop or OBS Studio → **Add Source (+)** → **Better Alerts**.
+4. Click **Install / Repair** (optionally toggle the remembered **Open `<App>` after installing** and **Close installer after installing** checkboxes, both on by default).
+5. In Streamlabs Desktop or OBS Studio, click **Add Source (+)** → **Better Alerts**.
 
 ### Clean Uninstall
 Open **`BetterAlerts-Setup.exe`**, select the target app (**Streamlabs Desktop** or **OBS Studio**), and click **Uninstall** — it cleanly removes only that target's plugin DLL and data folder (and for Streamlabs Desktop, restores your original `resources/app.asar` from `app.asar.bak` and removes `force-local-bundles`).
@@ -51,12 +51,12 @@ Open **`BetterAlerts-Setup.exe`**, select the target app (**Streamlabs Desktop**
 
 ### WebView2 GPU Rendering Engine
 - **100% Browser Fidelity** — renders live alert widgets in real Microsoft Edge WebView2 (`ICoreWebView2CompositionController`) so durations, overlays, CSS filters, fonts, and interactive audio behave identically to your browser.
-- **Zero-Copy D3D11 Texture Pipeline** — captures transparent (`RGBA 0,0,0,0`) compositor frames directly into a GPU shared texture matched to Streamlabs' D3D11 adapter via **Windows Graphics Capture**.
+- **Zero-Copy D3D11 Texture Pipeline** — captures transparent (`RGBA 0,0,0,0`) compositor frames directly into a GPU shared texture matched to the host app's D3D11 adapter via **Windows Graphics Capture**.
 - **Full Transparency & Multi-Source Safe** — uses a safe system `"Static"` host window class cleanly cleaned up across source reload/removal cycles.
 
 ### Source Properties
 - **Alert URL** — paste any browser alert link (`https://`, `http://`, `ws://`, `wss://`, or `file://`).
-- **Width / Height** — configurable capture canvas (`128`–`3840` × `128`–`2160`, default `1280 × 720`).
+- **Width / Height** — configurable capture canvas (`128`–`3840` × `128`–`2160`, default `1920 × 1080`).
 - **Mute Audio** — native page audio mute/unmute toggle (`ICoreWebView2_8::SetIsMuted`).
 - **Reload Page** — reloads the current alert URL cleanly on demand.
 - **Open Plugin Settings** — opens the global dark-mode Better Alerts settings window directly in the foreground.
@@ -70,8 +70,9 @@ Persisted separately per app so Streamlabs and OBS never mix settings or caches 
 - **Extra Chromium / WebView2 Flags** — optional advanced command-line arguments box.
 - **Reset to Defaults**, **Clear Cache**, **Check for Updates**, **Open Data Folder**, **Open GitHub**, and **Support Dev**.
 
-### Self-Healing Streamlabs Integration & Updater
-- **Update-Resilient ASAR Patcher** — on plugin startup, checks `force-local-bundles` and all 5 UI anchors inside `resources/app.asar` and restores them automatically if a Streamlabs Desktop update overwrote UI bundles.
+### Host Integration & Updater
+- **Matching Globe Source Icon** — displays a clean matching globe icon in both apps (`fas fa-globe` in Streamlabs Desktop and the native browser icon `OBS_ICON_TYPE_BROWSER` in OBS Studio).
+- **Update-Resilient ASAR Patcher** — on plugin startup, checks `force-local-bundles` and all 5 UI anchors inside Streamlabs `resources/app.asar` and restores them automatically if a Streamlabs Desktop update overwrote UI bundles.
 - **Built-In GitHub Release Updater** — checks [`Kurei1/Better-Alerts`](https://github.com/Kurei1/Better-Alerts/releases) from both **Plugin Settings** and **`BetterAlerts-Setup.exe`**.
 
 ---
