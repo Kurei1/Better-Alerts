@@ -4,8 +4,6 @@ members = [
     "crates/alert-backend-abi",
     "crates/alert-engine-core",
     "crates/alert-engine-host",
-    "crates/backend-test-pattern",
-    "crates/backend-mpv-pro",
     "crates/backend-webview2-gpu",
     "crates/alert-harness",
     "crates/better-alerts-setup",

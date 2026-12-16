@@ -1,9 +1,5 @@
-pub mod alert_client;
-pub mod asset_cache;
 pub mod backend_loader;
-pub mod backend_manager;
 pub mod plugin_settings;
-pub mod queue;
 pub mod slobs_ui_patcher;
 
 use parking_lot::RwLock;

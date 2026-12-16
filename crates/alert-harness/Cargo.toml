@@ -7,15 +7,9 @@ license.workspace = true
 [dependencies]
 alert-backend-abi.workspace = true
 alert-engine-core.workspace = true
-futures-util = "0.3"
-hex.workspace = true
-sha2.workspace = true
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.24"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
 ] }
