@@ -99,6 +99,9 @@ The installer only touches the selected host app (`Streamlabs Desktop` **or** `O
 - **Alert URL** — paste any browser alert link (`https://`, `http://`, `ws://`, `wss://`, or `file://`).
 - **Width / Height** — configurable capture canvas (`128`–`3840` × `128`–`2160`, default `1920 × 1080`).
 - **Mute Audio** — native page audio mute/unmute toggle (`ICoreWebView2_8::SetIsMuted`).
+- **Special Alert Layer (Capture Specific Alerts)** — split **one** alert URL across multiple layers on any platform:
+  - When enabled on a layer, reveals **Captured Alerts**, **Listen for Alert**, and **Manage / Delete Tags (x)**.
+  - Click **Listen for Alert** and send the alert you want to isolate — Better Alerts automatically identifies its unique payload signature across platforms, captures it as a removable tag (`×`), plays it **only** on that Special Layer, and automatically blacklists it from normal Better Alerts layers sharing the same URL.
 - **Reload Page** — reloads the current alert URL cleanly on demand.
 - **Open Plugin Settings** — opens the global dark-mode Better Alerts settings window directly in the foreground.
 - **Status** — live URL & resolution status readout (query tokens masked).

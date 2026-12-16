@@ -62,15 +62,14 @@ impl LoadedBackend {
         }
 
         let abi_ver = unsafe { (*vtable).abi_version };
-        if abi_ver != ALERT_BACKEND_ABI_VERSION {
+        let struct_size = unsafe { (*vtable).struct_size } as usize;
+        let expected_size = std::mem::size_of::<AlertBackendVTable>();
+        if abi_ver != ALERT_BACKEND_ABI_VERSION || struct_size < expected_size {
             unsafe {
-                if !(*vtable).instance.is_null() {
-                    ((*vtable).destroy)((*vtable).instance);
-                }
                 destroy_vtable_fn(vtable);
             }
             return Err(format!(
-                "ABI version mismatch: expected {ALERT_BACKEND_ABI_VERSION}, got {abi_ver}"
+                "ABI version/size mismatch: expected v{ALERT_BACKEND_ABI_VERSION} ({expected_size}B), got v{abi_ver} ({struct_size}B). Re-run BetterAlerts-Setup.exe to update."
             ));
         }
 
@@ -111,6 +110,26 @@ impl LoadedBackend {
         let rc = (vt.get_capabilities)(vt.instance, &mut caps);
         if rc == ALERT_OK {
             Some(caps)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_filter_json(&self, filter_json: &str) -> i32 {
+        let Ok(cstr) = std::ffi::CString::new(filter_json.replace('\0', "")) else {
+            return -1;
+        };
+        let vt = self.vtable();
+        (vt.set_filter_json)(vt.instance, cstr.as_ptr())
+    }
+
+    pub fn poll_captured_alert(&self) -> Option<String> {
+        let vt = self.vtable();
+        let mut buf = [0u8; 2048];
+        let n = (vt.poll_captured_alert)(vt.instance, buf.as_mut_ptr(), buf.len() as u32);
+        if n > 0 {
+            let len = (n as usize).min(buf.len());
+            Some(String::from_utf8_lossy(&buf[..len]).into_owned())
         } else {
             None
         }

@@ -16,7 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **WebView2 GPU Rendering Engine (`backend_webview2_gpu.dll`):** Hardware-accelerated Microsoft Edge WebView2 (`ICoreWebView2CompositionController`) rendered through DirectComposition and captured zero-copy via Windows Graphics Capture into a premultiplied-alpha (`OBS_EFFECT_PREMULTIPLIED_ALPHA`) D3D11 shared texture.
-- **Native `libobs` Source Plugin (`alert-engine-host.dll`):** Exposes **Better Alerts** (`1920 × 1080` default canvas, configurable `128`–`3840` × `128`–`2160`) with `Alert URL`, `Width`, `Height`, `Mute Audio`, `Reload Page`, `Open Plugin Settings`, and masked `Status`.
+- **Native `libobs` Source Plugin (`alert-engine-host.dll`):** Exposes **Better Alerts** (`1920 × 1080` default canvas, configurable `128`–`3840` × `128`–`2160`) with `Alert URL`, `Width`, `Height`, `Mute Audio`, `Special Alert Layer` routing, `Reload Page`, `Open Plugin Settings`, and masked `Status`.
+- **Special Alert Layer & Cross-Layer Auto-Blacklist:** Platform-agnostic WebSocket/EventSource alert fingerprint listener that lets users isolate specific alerts onto dedicated layers with clickable `×` pill tags while automatically suppressing them on normal layers sharing the same URL.
 - **Dual-Target Installer & Uninstaller (`BetterAlerts-Setup.exe`):** Dark-mode Win32 UI supporting both **Streamlabs Desktop** and **OBS Studio**, smart initial mode selection, and clean per-app install/repair/uninstall.
 - **Remembered Post-Install Options:** Side-by-side checkboxes (`Open <App> after installing` and `Close installer after installing`, both enabled by default) persisted in `%APPDATA%\better-alerts\setup-state.json`.
 - **Per-App Settings & WebView2 Profiles:** Isolated configuration and Edge WebView2 user data under `%APPDATA%\better-alerts\streamlabs\` and `%APPDATA%\better-alerts\obs\`.

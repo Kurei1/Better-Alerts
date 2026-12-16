@@ -1,6 +1,7 @@
 use crate::d3d11_surface::D3d11SharedSurface;
 use parking_lot::Mutex;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,13 +10,15 @@ use std::thread::JoinHandle;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_8,
     ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
-    ICoreWebView2Environment, ICoreWebView2Environment3, COREWEBVIEW2_COLOR,
+    ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2NavigationCompletedEventArgs,
+    ICoreWebView2WebMessageReceivedEventArgs, COREWEBVIEW2_COLOR,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
 };
-use windows::core::{w, Error as WinError, HSTRING, IUnknown, Interface, PCWSTR};
+use windows::core::{w, Error as WinError, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 use windows::Foundation::Numerics::Vector2;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -84,14 +87,304 @@ pub enum WorkerCommand {
     Navigate(String),
     Stop,
     SetMuted(bool),
+    SetFilterJson(String),
     Shutdown,
 }
+
+const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
+  if (window.__baInterceptorInstalled) return;
+  window.__baInterceptorInstalled = true;
+
+  var cfg = { mode: 'passthrough', listening: false, signatures: [] };
+  var sigSet = new Set();
+
+  function refreshSigSet() {
+    sigSet = new Set(Array.isArray(cfg.signatures) ? cfg.signatures : []);
+  }
+
+  window.__baSetFilter = function (next) {
+    if (!next || typeof next !== 'object') return;
+    cfg = {
+      mode: next.mode || 'passthrough',
+      listening: Boolean(next.listening),
+      signatures: Array.isArray(next.signatures) ? next.signatures : []
+    };
+    refreshSigSet();
+  };
+
+  var IGNORE_SOCKET_EVENTS = new Set([
+    'ping', 'pong', 'heartbeat', 'hb', 'keepalive', 'status', 'connected', 'disconnect',
+    'authenticated', 'auth', 'config', 'settings', 'roomuser', 'viewercount', 'viewer_count',
+    'viewers', 'chat', 'chatmessage', 'member', 'like', 'follow_count', 'stats', 'ack', 'sync'
+  ]);
+
+  var VOLATILE_KEYS = new Set([
+    'id', '_id', 'uid', 'uuid', 'guid', 'nonce', 'seq', 'sid', 'token', 'sockettoken',
+    'timestamp', 'ts', 'time', 'date', 'createdat', 'created_at', 'updatedat', 'updated_at',
+    'user', 'username', 'user_name', 'displayname', 'display_name', 'nickname', 'nick',
+    'sender', 'sendername', 'viewer', 'from', 'author', 'avatar', 'profilepicture',
+    'profilepictureurl', 'avatarurl', 'message', 'msg', 'comment', 'text', 'body',
+    'formattedamount', 'formatted_amount', 'repeatcount', 'repeat_count', 'combo', 'count',
+    'execid', 'executionid', 'execution_id', 'hash', 'checksum'
+  ]);
+
+  var PRIORITY_KEYS = [
+    'type', 'event', 'eventtype', 'event_type', 'listener', 'actionname', 'action_name',
+    'giftname', 'gift_name', 'alertname', 'alert_name', 'variation', 'variationname',
+    'variation_name', 'variationid', 'variation_id', 'actionid', 'action_id',
+    'screenactionid', 'screen_action_id', 'giftid', 'gift_id', 'alertid', 'alert_id',
+    'ruleid', 'rule_id', 'trigger', 'command', 'templateid', 'template_id', 'condition'
+  ];
+
+  var IDENTITY_PARENTS = new Set(['gift', 'variation', 'alert', 'action', 'effect', 'item', 'reward', 'sticker']);
+  var MEDIA_RE = /\/([^\/?#]+\.(?:webm|mp4|mov|m4v|gif|webp|png|jpg|jpeg|mp3|wav|ogg|flac|m4a))(?:$|[?#])/i;
+
+  function parsePayload(raw) {
+    if (typeof raw !== 'string') return null;
+    var s = raw.trim();
+    if (!s || s === '2' || s === '3' || s === '40' || s === '41' || s.charAt(0) === '0') {
+      return null;
+    }
+    var sockEvent = null;
+    var payload = null;
+    if (s.indexOf('42') === 0) {
+      var bracket = s.indexOf('[');
+      if (bracket === -1) return null;
+      try {
+        var arr = JSON.parse(s.slice(bracket));
+        if (!Array.isArray(arr) || arr.length === 0) return null;
+        if (typeof arr[0] === 'string') sockEvent = arr[0];
+        payload = arr.length > 1 ? arr[1] : null;
+      } catch (_) {
+        return null;
+      }
+    } else if (s.charAt(0) === '{' || s.charAt(0) === '[') {
+      try {
+        payload = JSON.parse(s);
+      } catch (_) {
+        return null;
+      }
+    } else {
+      return null;
+    }
+
+    if (sockEvent && IGNORE_SOCKET_EVENTS.has(sockEvent.toLowerCase())) {
+      return null;
+    }
+    if (!payload || typeof payload !== 'object') {
+      return null;
+    }
+    return { sockEvent: sockEvent, payload: payload };
+  }
+
+  function extractAlertFingerprint(raw) {
+    var parsed = parsePayload(raw);
+    if (!parsed) return null;
+
+    var kv = Object.create(null);
+    var mediaFiles = [];
+    var fallbackPairs = [];
+
+    function walk(node, parentKey, depth) {
+      if (depth > 6 || node === null || node === undefined) return;
+      if (typeof node === 'string') {
+        var mm = node.match(MEDIA_RE);
+        if (mm && mm[1]) {
+          var mf = mm[1].toLowerCase();
+          if (mediaFiles.indexOf(mf) === -1 && mediaFiles.length < 3) {
+            mediaFiles.push(mf);
+          }
+        }
+        return;
+      }
+      if (typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length && i < 6; i++) {
+          walk(node[i], parentKey, depth + 1);
+        }
+        return;
+      }
+      var keys = Object.keys(node);
+      for (var j = 0; j < keys.length; j++) {
+        var k = keys[j];
+        var kl = k.toLowerCase();
+        var v = node[k];
+        if (VOLATILE_KEYS.has(kl)) continue;
+
+        if (typeof v === 'string') {
+          var vs = v.trim();
+          if (!vs) continue;
+          var m = vs.match(MEDIA_RE);
+          if (m && m[1]) {
+            var fn = m[1].toLowerCase();
+            if (mediaFiles.indexOf(fn) === -1 && mediaFiles.length < 3) {
+              mediaFiles.push(fn);
+            }
+            continue;
+          }
+          if (PRIORITY_KEYS.indexOf(kl) !== -1) {
+            if (!kv[kl]) kv[kl] = vs.slice(0, 64);
+          } else if (kl === 'name' && IDENTITY_PARENTS.has(parentKey)) {
+            if (!kv[parentKey + '_name']) kv[parentKey + '_name'] = vs.slice(0, 64);
+          } else if (vs.length <= 48 && vs.indexOf('\n') === -1 && fallbackPairs.length < 6) {
+            fallbackPairs.push(kl + '=' + vs.slice(0, 48));
+          }
+        } else if (typeof v === 'number' || typeof v === 'boolean') {
+          if (PRIORITY_KEYS.indexOf(kl) !== -1) {
+            if (!kv[kl]) kv[kl] = String(v);
+          }
+        } else if (v && typeof v === 'object') {
+          walk(v, kl, depth + 1);
+        }
+      }
+    }
+
+    walk(parsed.payload, '', 0);
+
+    var primaryType = kv.type || kv.event || kv.eventtype || kv.event_type || kv.listener || parsed.sockEvent || '';
+    if (primaryType && IGNORE_SOCKET_EVENTS.has(String(primaryType).toLowerCase())) {
+      return null;
+    }
+
+    var parts = [];
+    if (parsed.sockEvent && parsed.sockEvent.toLowerCase() !== 'message' && parsed.sockEvent.toLowerCase() !== 'event') {
+      parts.push('sock=' + parsed.sockEvent.slice(0, 40));
+    }
+    for (var pi = 0; pi < PRIORITY_KEYS.length; pi++) {
+      var pk = PRIORITY_KEYS[pi];
+      if (kv[pk] !== undefined) parts.push(pk + '=' + kv[pk]);
+    }
+    var extraKeys = Object.keys(kv).sort();
+    for (var ei = 0; ei < extraKeys.length; ei++) {
+      var ek = extraKeys[ei];
+      if (PRIORITY_KEYS.indexOf(ek) === -1) {
+        parts.push(ek + '=' + kv[ek]);
+      }
+    }
+    if (mediaFiles.length > 0) {
+      parts.push('media=' + mediaFiles.slice().sort().join(','));
+    }
+    if (parts.length === 0 && fallbackPairs.length > 0) {
+      fallbackPairs.sort();
+      parts = fallbackPairs.slice(0, 3);
+    }
+    if (parts.length === 0) return null;
+
+    var signature = parts.join('|').slice(0, 320);
+    var label = kv.actionname || kv.action_name || kv.giftname || kv.gift_name ||
+      kv.alertname || kv.alert_name || kv.variationname || kv.variation_name ||
+      kv.gift_name || kv.variation_name || kv.action_name ||
+      kv.gift_name || kv.gift_id || '';
+    if (!label) {
+      var namedKey = extraKeys.find(function (k) { return /_name$/.test(k); });
+      if (namedKey) label = kv[namedKey];
+    }
+    if (!label) {
+      var typePart = kv.type || kv.event || kv.eventtype || kv.event_type || kv.listener || kv.trigger || kv.command || '';
+      var varPart = kv.variation || kv.variationid || kv.variation_id || '';
+      if (typePart && varPart) label = typePart + ': ' + varPart;
+      else if (typePart) label = typePart;
+      else if (mediaFiles.length > 0) label = mediaFiles[0];
+      else if (parsed.sockEvent) label = parsed.sockEvent;
+      else label = signature;
+    }
+    label = String(label).replace(/\s+/g, ' ').trim().slice(0, 48);
+    if (!label) label = signature.slice(0, 48);
+    return { signature: signature, label: label };
+  }
+
+  function handleIncomingData(rawData) {
+    if (cfg.mode === 'passthrough' && !cfg.listening) {
+      return true;
+    }
+    var fp = extractAlertFingerprint(rawData);
+    if (!fp) {
+      return true;
+    }
+    if (cfg.listening) {
+      cfg.listening = false;
+      try {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify({
+            __ba_captured: true,
+            signature: fp.signature,
+            label: fp.label
+          }));
+        }
+      } catch (_) {}
+      return true;
+    }
+    if (cfg.mode === 'allow_only') {
+      return sigSet.has(fp.signature);
+    }
+    if (cfg.mode === 'exclude') {
+      return !sigSet.has(fp.signature);
+    }
+    return true;
+  }
+
+  function patchMessageTarget(TargetCtor) {
+    if (!TargetCtor || !TargetCtor.prototype) return;
+    var proto = TargetCtor.prototype;
+    var desc = Object.getOwnPropertyDescriptor(proto, 'onmessage');
+    if (desc && desc.set && !proto.__baPatchedOnMsg) {
+      proto.__baPatchedOnMsg = true;
+      Object.defineProperty(proto, 'onmessage', {
+        configurable: true,
+        enumerable: true,
+        get: desc.get,
+        set: function (fn) {
+          if (typeof fn !== 'function') {
+            return desc.set.call(this, fn);
+          }
+          var wrapped = function (ev) {
+            if (ev && !handleIncomingData(ev.data)) return;
+            return fn.call(this, ev);
+          };
+          return desc.set.call(this, wrapped);
+        }
+      });
+    }
+    var origAdd = proto.addEventListener;
+    var origRem = proto.removeEventListener;
+    if (typeof origAdd === 'function' && !proto.__baPatchedListeners) {
+      proto.__baPatchedListeners = true;
+      proto.addEventListener = function (type, listener, options) {
+        if (type === 'message' && typeof listener === 'function') {
+          if (!this.__baListenerMap) this.__baListenerMap = new WeakMap();
+          var wrapped = this.__baListenerMap.get(listener);
+          if (!wrapped) {
+            wrapped = function (ev) {
+              if (ev && !handleIncomingData(ev.data)) return;
+              return listener.call(this, ev);
+            };
+            this.__baListenerMap.set(listener, wrapped);
+          }
+          return origAdd.call(this, type, wrapped, options);
+        }
+        return origAdd.call(this, type, listener, options);
+      };
+      if (typeof origRem === 'function') {
+        proto.removeEventListener = function (type, listener, options) {
+          if (type === 'message' && this.__baListenerMap && this.__baListenerMap.has(listener)) {
+            return origRem.call(this, type, this.__baListenerMap.get(listener), options);
+          }
+          return origRem.call(this, type, listener, options);
+        };
+      }
+    }
+  }
+
+  patchMessageTarget(window.WebSocket);
+  patchMessageTarget(window.EventSource);
+})();"#;
 
 pub struct WebViewWorker {
     tx: mpsc::Sender<WorkerCommand>,
     hwnd_val: Arc<Mutex<usize>>,
     playing: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    captured_queue: Arc<Mutex<VecDeque<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -105,12 +398,14 @@ impl WebViewWorker {
         let hwnd_val = Arc::new(Mutex::new(0usize));
         let playing = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(Mutex::new(None));
+        let captured_queue = Arc::new(Mutex::new(VecDeque::new()));
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<usize, String>>();
 
         let hwnd_clone = Arc::clone(&hwnd_val);
         let playing_clone = Arc::clone(&playing);
         let err_clone = Arc::clone(&last_error);
+        let cap_clone = Arc::clone(&captured_queue);
 
         let thread = std::thread::Builder::new()
             .name("wv2-gpu-worker".to_string())
@@ -123,6 +418,7 @@ impl WebViewWorker {
                     hwnd_clone,
                     playing_clone,
                     err_clone,
+                    cap_clone,
                     ready_tx,
                 );
             })
@@ -134,6 +430,7 @@ impl WebViewWorker {
                 hwnd_val,
                 playing,
                 last_error,
+                captured_queue,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -153,7 +450,7 @@ impl WebViewWorker {
             WorkerCommand::Stop | WorkerCommand::Shutdown => {
                 self.playing.store(false, Ordering::SeqCst)
             }
-            WorkerCommand::SetMuted(_) => {}
+            WorkerCommand::SetMuted(_) | WorkerCommand::SetFilterJson(_) => {}
         }
         let _ = self.tx.send(cmd);
         let hwnd = *self.hwnd_val.lock();
@@ -162,6 +459,10 @@ impl WebViewWorker {
                 let _ = PostMessageW(HWND(hwnd as *mut _), WM_WV2_COMMAND, WPARAM(0), LPARAM(0));
             }
         }
+    }
+
+    pub fn poll_captured_alert(&self) -> Option<String> {
+        self.captured_queue.lock().pop_front()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -197,6 +498,8 @@ struct StaState {
     _capture_session: Option<GraphicsCaptureSession>,
     pending_url: Option<String>,
     pending_muted: bool,
+    pending_filter_json: Option<String>,
+    captured_queue: Arc<Mutex<VecDeque<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -233,6 +536,16 @@ impl StaState {
             }
         }
     }
+
+    fn apply_filter_json(&mut self, json: String) {
+        self.pending_filter_json = Some(json.clone());
+        if let Some(ref wv) = self.webview {
+            let script = format!("window.__baSetFilter && window.__baSetFilter({json});");
+            let hscript = HSTRING::from(script);
+            let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = unsafe { wv.ExecuteScript(&hscript, &done) };
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,13 +557,22 @@ fn run_sta_thread(
     hwnd_out: Arc<Mutex<usize>>,
     _playing: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    captured_queue: Arc<Mutex<VecDeque<String>>>,
     ready_tx: mpsc::Sender<Result<usize, String>>,
 ) {
     unsafe {
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
     }
 
-    let setup = unsafe { init_sta_components(&surface, width, height, Arc::clone(&last_error)) };
+    let setup = unsafe {
+        init_sta_components(
+            &surface,
+            width,
+            height,
+            Arc::clone(&captured_queue),
+            Arc::clone(&last_error),
+        )
+    };
     let sta_rc = match setup {
         Ok(state) => {
             let raw_hwnd = state.hwnd.0 as usize;
@@ -287,6 +609,9 @@ fn run_sta_thread(
                         }
                         WorkerCommand::SetMuted(muted) => {
                             sta_rc.borrow_mut().apply_muted(muted);
+                        }
+                        WorkerCommand::SetFilterJson(json) => {
+                            sta_rc.borrow_mut().apply_filter_json(json);
                         }
                         WorkerCommand::Shutdown => {
                             should_quit = true;
@@ -326,6 +651,7 @@ unsafe fn init_sta_components(
     surface: &Arc<D3d11SharedSurface>,
     width: u32,
     height: u32,
+    captured_queue: Arc<Mutex<VecDeque<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
 ) -> Result<StaState, String> {
     let dq_opts = DispatcherQueueOptions {
@@ -439,6 +765,8 @@ unsafe fn init_sta_components(
         _capture_session: Some(session),
         pending_url: None,
         pending_muted: false,
+        pending_filter_json: None,
+        captured_queue,
         last_error,
     })
 }
@@ -520,8 +848,88 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                 if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
                                     let _ = wv8.SetIsMuted(sta.pending_muted);
                                 }
+                                let init_js = HSTRING::from(ALERT_FILTER_INIT_SCRIPT);
+                                let _ = wv.AddScriptToExecuteOnDocumentCreated(&init_js, None);
+
+                                let cap_q = Arc::clone(&sta.captured_queue);
+                                let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
+                                    move |_sender,
+                                          args: Option<ICoreWebView2WebMessageReceivedEventArgs>| {
+                                        let Some(args) = args else {
+                                            return Ok(());
+                                        };
+                                        let mut raw_pwstr = PWSTR::null();
+                                        if args.TryGetWebMessageAsString(&mut raw_pwstr).is_ok()
+                                            && !raw_pwstr.is_null()
+                                        {
+                                            let msg = raw_pwstr.to_string().unwrap_or_default();
+                                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                                raw_pwstr.0 as *const _,
+                                            ));
+                                            if msg.len() <= 1024 {
+                                                if let Ok(val) =
+                                                    serde_json::from_str::<serde_json::Value>(&msg)
+                                                {
+                                                    if val
+                                                        .get("__ba_captured")
+                                                        .and_then(|b| b.as_bool())
+                                                        == Some(true)
+                                                    {
+                                                        let sig = val
+                                                            .get("signature")
+                                                            .and_then(|s| s.as_str())
+                                                            .unwrap_or("")
+                                                            .trim()
+                                                            .to_string();
+                                                        let label = val
+                                                            .get("label")
+                                                            .and_then(|s| s.as_str())
+                                                            .unwrap_or("")
+                                                            .trim()
+                                                            .to_string();
+                                                        if !sig.is_empty() {
+                                                            let clean = serde_json::json!({
+                                                                "signature": sig,
+                                                                "label": if label.is_empty() { sig } else { label }
+                                                            })
+                                                            .to_string();
+                                                            let mut q = cap_q.lock();
+                                                            if q.len() < 32 {
+                                                                q.push_back(clean);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                let mut msg_token = std::mem::zeroed();
+                                let _ = wv.add_WebMessageReceived(&msg_handler, &mut msg_token);
+
+                                let sta_nav_weak = Rc::downgrade(&sta_ref2);
+                                let nav_handler = NavigationCompletedEventHandler::create(Box::new(
+                                    move |_sender,
+                                          _args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                                        if let Some(sr) = sta_nav_weak.upgrade() {
+                                            let mut st = sr.borrow_mut();
+                                            if let Some(cfg_json) = st.pending_filter_json.clone() {
+                                                st.apply_filter_json(cfg_json);
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                let mut nav_token = std::mem::zeroed();
+                                let _ = wv.add_NavigationCompleted(&nav_handler, &mut nav_token);
+
                                 let pending = sta.pending_url.take();
+                                let pending_filter = sta.pending_filter_json.clone();
                                 sta.webview = Some(wv);
+                                if let Some(cfg_json) = pending_filter {
+                                    sta.apply_filter_json(cfg_json);
+                                }
                                 if let Some(u) = pending {
                                     sta.navigate_or_queue(u);
                                 }

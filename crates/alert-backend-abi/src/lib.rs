@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr};
 
-pub const ALERT_BACKEND_ABI_VERSION: u32 = 1;
+pub const ALERT_BACKEND_ABI_VERSION: u32 = 2;
 
 pub const ALERT_OK: i32 = 0;
 pub const ALERT_ERR_INVALID_ARG: i32 = -1;
@@ -93,6 +93,10 @@ pub struct AlertBackendVTable {
     pub get_capabilities:
         extern "C" fn(inst: *mut c_void, out_caps: *mut AlertBackendCapabilities) -> i32,
     pub is_playing: extern "C" fn(inst: *mut c_void) -> bool,
+    pub set_filter_json:
+        extern "C" fn(inst: *mut c_void, filter_json_utf8: *const c_char) -> i32,
+    pub poll_captured_alert:
+        extern "C" fn(inst: *mut c_void, out_json_utf8: *mut u8, max_len: u32) -> i32,
     pub destroy: extern "C" fn(inst: *mut c_void),
 }
 
@@ -163,7 +167,7 @@ mod tests {
 
     #[test]
     fn abi_layout_invariants() {
-        assert_eq!(ALERT_BACKEND_ABI_VERSION, 1);
+        assert_eq!(ALERT_BACKEND_ABI_VERSION, 2);
         assert_eq!(
             size_of::<AlertBackendCapabilities>(),
             64 + 128 + 32 + 256 + 4 + 1 + 1 + 2 + 256

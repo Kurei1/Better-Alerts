@@ -47,7 +47,7 @@ Better Alerts collects **no usage telemetry, crash tracking, or personal data**.
 3. **Update Checks:** Clicking **Check for Updates** in Plugin Settings or `BetterAlerts-Setup.exe` queries `https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest`.
 4. **Explicit User Links:** Opening **GitHub**, **Support Dev**, or the Edge WebView2 download prompt when triggered by clicking a button.
 
-Sensitive query string parameters (such as `?token=...`, `key=...`, or `secret=...`) in alert endpoint URLs are masked in status readouts and logs.
+Sensitive query string parameters (such as `?token=...`, `key=...`, or `secret=...`) in alert endpoint URLs are masked in status readouts and logs. When **Special Alert Layer** is active, the embedded WebView2 message handler strictly accepts only read-only `{ "__ba_captured": true, "signature": "...", "label": "..." }` JSON payloads with zero shell, file-system, or host-object access.
 
 ---
 

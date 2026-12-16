@@ -5,8 +5,9 @@ use crate::obs_ffi::{
     obs_data_get_bool, obs_data_get_int, obs_data_get_string, obs_data_set_default_bool,
     obs_data_set_default_int, obs_data_set_default_string, obs_data_set_string,
     obs_properties_add_bool, obs_properties_add_button2, obs_properties_add_int,
-    obs_properties_add_text, obs_properties_create, obs_property_set_enabled, ObsData,
-    ObsProperties, ObsProperty, OBS_TEXT_DEFAULT, OBS_TEXT_INFO,
+    obs_properties_add_text, obs_properties_create, obs_properties_get, obs_property_set_enabled,
+    obs_property_set_modified_callback2, obs_property_set_visible, ObsData, ObsProperties,
+    ObsProperty, OBS_TEXT_DEFAULT, OBS_TEXT_INFO,
 };
 use crate::SafeSourceRef;
 
@@ -14,6 +15,11 @@ pub const PROP_ALERT_URL: &CStr = c"alert_endpoint_url";
 pub const PROP_WIDTH: &CStr = c"canvas_width";
 pub const PROP_HEIGHT: &CStr = c"canvas_height";
 pub const PROP_MUTE_AUDIO: &CStr = c"mute_audio";
+pub const PROP_SPECIAL_LAYER: &CStr = c"special_alert_layer";
+pub const PROP_CAPTURED_TAGS_DISPLAY: &CStr = c"captured_alerts_display";
+pub const PROP_BTN_LISTEN: &CStr = c"btn_listen_alert";
+pub const PROP_BTN_MANAGE_TAGS: &CStr = c"btn_manage_tags";
+pub const PROP_CAPTURED_RULES_JSON: &CStr = c"captured_alert_rules_json";
 pub const PROP_BTN_RELOAD: &CStr = c"btn_reload";
 pub const PROP_BTN_PLUGIN_SETTINGS: &CStr = c"btn_plugin_settings";
 pub const PROP_CONN_STATUS: &CStr = c"connection_status";
@@ -26,6 +32,13 @@ pub unsafe extern "C" fn get_defaults(settings: *mut ObsData) {
     obs_data_set_default_int(settings, PROP_WIDTH.as_ptr(), 1920);
     obs_data_set_default_int(settings, PROP_HEIGHT.as_ptr(), 1080);
     obs_data_set_default_bool(settings, PROP_MUTE_AUDIO.as_ptr(), false);
+    obs_data_set_default_bool(settings, PROP_SPECIAL_LAYER.as_ptr(), false);
+    obs_data_set_default_string(
+        settings,
+        PROP_CAPTURED_TAGS_DISPLAY.as_ptr(),
+        c"None yet — click Listen then send an alert.".as_ptr(),
+    );
+    obs_data_set_default_string(settings, PROP_CAPTURED_RULES_JSON.as_ptr(), c"[]".as_ptr());
     obs_data_set_default_string(
         settings,
         PROP_CONN_STATUS.as_ptr(),
@@ -66,6 +79,56 @@ pub unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut ObsProperties
         PROP_MUTE_AUDIO.as_ptr(),
         c"Mute Audio".as_ptr(),
     );
+    let special_prop = obs_properties_add_bool(
+        props,
+        PROP_SPECIAL_LAYER.as_ptr(),
+        c"Special Alert Layer (Capture Specific Alerts)".as_ptr(),
+    );
+
+    let is_special = if !data.is_null() {
+        let state = &*(data as *mut crate::AlertSourceState);
+        state.is_special_mode()
+    } else {
+        false
+    };
+
+    let tags_prop = obs_properties_add_text(
+        props,
+        PROP_CAPTURED_TAGS_DISPLAY.as_ptr(),
+        c"Captured Alerts".as_ptr(),
+        OBS_TEXT_DEFAULT,
+    );
+    if !tags_prop.is_null() {
+        obs_property_set_enabled(tags_prop, false);
+        obs_property_set_visible(tags_prop, is_special);
+    }
+
+    let listen_prop = obs_properties_add_button2(
+        props,
+        PROP_BTN_LISTEN.as_ptr(),
+        c"Listen for Alert".as_ptr(),
+        on_btn_listen,
+        data,
+    );
+    if !listen_prop.is_null() {
+        obs_property_set_visible(listen_prop, is_special);
+    }
+
+    let manage_prop = obs_properties_add_button2(
+        props,
+        PROP_BTN_MANAGE_TAGS.as_ptr(),
+        c"Manage / Delete Tags (x)".as_ptr(),
+        on_btn_manage_tags,
+        data,
+    );
+    if !manage_prop.is_null() {
+        obs_property_set_visible(manage_prop, is_special);
+    }
+
+    if !special_prop.is_null() {
+        obs_property_set_modified_callback2(special_prop, on_special_layer_modified, data);
+    }
+
     obs_properties_add_button2(
         props,
         PROP_BTN_RELOAD.as_ptr(),
@@ -93,6 +156,56 @@ pub unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut ObsProperties
 
     let _ = data;
     props
+}
+
+unsafe extern "C" fn on_special_layer_modified(
+    priv_data: *mut c_void,
+    props: *mut ObsProperties,
+    _property: *mut ObsProperty,
+    settings: *mut ObsData,
+) -> bool {
+    let enabled = get_bool(settings, PROP_SPECIAL_LAYER, false);
+    for name in [
+        PROP_CAPTURED_TAGS_DISPLAY,
+        PROP_BTN_LISTEN,
+        PROP_BTN_MANAGE_TAGS,
+    ] {
+        let p = obs_properties_get(props, name.as_ptr());
+        if !p.is_null() {
+            obs_property_set_visible(p, enabled);
+        }
+    }
+    if !priv_data.is_null() {
+        let state = &*(priv_data as *mut crate::AlertSourceState);
+        state.set_special_mode(enabled);
+    }
+    true
+}
+
+unsafe extern "C" fn on_btn_listen(
+    _props: *mut ObsProperties,
+    _property: *mut ObsProperty,
+    data: *mut c_void,
+) -> bool {
+    if data.is_null() {
+        return false;
+    }
+    let state = &*(data as *mut crate::AlertSourceState);
+    state.toggle_listen();
+    true
+}
+
+unsafe extern "C" fn on_btn_manage_tags(
+    _props: *mut ObsProperties,
+    _property: *mut ObsProperty,
+    data: *mut c_void,
+) -> bool {
+    if data.is_null() {
+        return false;
+    }
+    let state = &*(data as *mut crate::AlertSourceState);
+    state.open_tag_manager();
+    false
 }
 
 unsafe extern "C" fn on_btn_reload(

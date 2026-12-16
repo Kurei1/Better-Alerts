@@ -1,16 +1,22 @@
 mod obs_ffi;
 mod properties;
 mod settings_dialog;
+mod tags_dialog;
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::mem::offset_of;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use alert_backend_abi::ALERT_OK;
+use alert_engine_core::alert_routing::{
+    dedup_rules, format_tags_summary, parse_rules_json, serialize_rules_json,
+    shared_routing_registry, CapturedAlertRule, EffectiveFilterConfig,
+};
 use alert_engine_core::backend_loader::{backends_root_dir, LoadedBackend};
 use alert_engine_core::plugin_settings::{backend_dir_path_for, HostApp};
 use alert_engine_core::slobs_ui_patcher::{ensure_streamlabs_ui_patched, PatchStatus};
@@ -27,7 +33,8 @@ use obs_ffi::{
 use parking_lot::Mutex;
 use properties::{
     get_bool, get_defaults, get_i64, get_properties, get_str, set_str, update_status_on_source,
-    PROP_ALERT_URL, PROP_CONN_STATUS, PROP_HEIGHT, PROP_MUTE_AUDIO, PROP_WIDTH,
+    PROP_ALERT_URL, PROP_CAPTURED_RULES_JSON, PROP_CAPTURED_TAGS_DISPLAY, PROP_CONN_STATUS,
+    PROP_HEIGHT, PROP_MUTE_AUDIO, PROP_SPECIAL_LAYER, PROP_WIDTH,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
@@ -37,6 +44,28 @@ use windows::Win32::System::LibraryLoader::{
 };
 
 static mut OBS_MODULE_POINTER: *mut ObsModule = ptr::null_mut();
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SOURCES: OnceLock<Mutex<HashMap<u64, Weak<AlertSourceState>>>> = OnceLock::new();
+
+fn active_sources_map() -> &'static Mutex<HashMap<u64, Weak<AlertSourceState>>> {
+    ACTIVE_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn broadcast_routing_updates(updates: Vec<(u64, EffectiveFilterConfig)>) {
+    if updates.is_empty() {
+        return;
+    }
+    let resolved: Vec<(Arc<AlertSourceState>, EffectiveFilterConfig)> = {
+        let map = active_sources_map().lock();
+        updates
+            .into_iter()
+            .filter_map(|(id, cfg)| map.get(&id).and_then(Weak::upgrade).map(|s| (s, cfg)))
+            .collect()
+    };
+    for (src, cfg) in resolved {
+        src.apply_effective_filter(&cfg);
+    }
+}
 
 pub struct SafeSourceRef {
     source: Mutex<*mut ObsSource>,
@@ -99,6 +128,10 @@ struct RenderState {
     backend_height: u32,
     alert_url: String,
     mute_audio: bool,
+    special_mode: bool,
+    listening: bool,
+    captured_rules: Vec<CapturedAlertRule>,
+    last_filter_json: String,
     backend: Option<LoadedBackend>,
     last_shared_handle: usize,
     shared_tex: Option<NonNull<GsTexture>>,
@@ -120,6 +153,10 @@ impl Default for RenderState {
             backend_height: 0,
             alert_url: String::new(),
             mute_audio: false,
+            special_mode: false,
+            listening: false,
+            captured_rules: Vec::new(),
+            last_filter_json: String::new(),
             backend: None,
             last_shared_handle: 0,
             shared_tex: None,
@@ -133,16 +170,164 @@ impl Default for RenderState {
 }
 
 pub struct AlertSourceState {
+    id: u64,
     source_ref: Arc<SafeSourceRef>,
     render: Arc<Mutex<RenderState>>,
 }
 
 impl AlertSourceState {
-    fn new(source: *mut ObsSource) -> Self {
+    fn new(id: u64, source: *mut ObsSource) -> Self {
         Self {
+            id,
             source_ref: Arc::new(SafeSourceRef::new(source)),
             render: Arc::new(Mutex::new(RenderState::default())),
         }
+    }
+
+    pub fn is_special_mode(&self) -> bool {
+        self.render.lock().special_mode
+    }
+
+    pub fn snapshot_routing(&self) -> (bool, bool, Vec<CapturedAlertRule>) {
+        let r = self.render.lock();
+        (r.special_mode, r.listening, r.captured_rules.clone())
+    }
+
+    pub fn open_tag_manager(&self) {
+        let weak = active_sources_map()
+            .lock()
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_default();
+        tags_dialog::open_tags_dialog(weak);
+    }
+
+    fn apply_effective_filter(&self, cfg: &EffectiveFilterConfig) {
+        let Ok(json) = serde_json::to_string(cfg) else {
+            return;
+        };
+        let mut r = self.render.lock();
+        r.last_filter_json = json.clone();
+        if let Some(ref backend) = r.backend {
+            let _ = backend.set_filter_json(&json);
+        }
+    }
+
+    fn sync_routing_and_broadcast(&self) {
+        let (url, special, listening, rules) = {
+            let r = self.render.lock();
+            (
+                r.alert_url.clone(),
+                r.special_mode,
+                r.listening,
+                r.captured_rules.clone(),
+            )
+        };
+        let updates = shared_routing_registry()
+            .lock()
+            .register_or_update(self.id, &url, special, listening, rules);
+        broadcast_routing_updates(updates);
+    }
+
+    fn persist_rules_and_summary(&self, rules: &[CapturedAlertRule], listening: bool) {
+        if let Some(settings) = self.source_ref.get_settings() {
+            set_str(settings, PROP_CAPTURED_RULES_JSON, &serialize_rules_json(rules));
+            set_str(
+                settings,
+                PROP_CAPTURED_TAGS_DISPLAY,
+                &format_tags_summary(rules, listening),
+            );
+            self.source_ref.release_settings(settings);
+            self.source_ref.update_properties();
+        }
+    }
+
+    pub fn set_special_mode(&self, enabled: bool) {
+        let (rules, listening) = {
+            let mut r = self.render.lock();
+            r.special_mode = enabled;
+            if !enabled {
+                r.listening = false;
+            }
+            (r.captured_rules.clone(), r.listening)
+        };
+        if let Some(settings) = self.source_ref.get_settings() {
+            set_str(
+                settings,
+                PROP_CAPTURED_TAGS_DISPLAY,
+                &format_tags_summary(&rules, listening),
+            );
+            self.source_ref.release_settings(settings);
+        }
+        self.sync_routing_and_broadcast();
+    }
+
+    pub fn toggle_listen(&self) {
+        let (rules, listening) = {
+            let mut r = self.render.lock();
+            if !r.special_mode {
+                r.listening = false;
+            } else {
+                r.listening = !r.listening;
+            }
+            (r.captured_rules.clone(), r.listening)
+        };
+        self.persist_rules_and_summary(&rules, listening);
+        self.sync_routing_and_broadcast();
+    }
+
+    pub fn remove_tag_at(&self, idx: usize) {
+        let (rules, listening) = {
+            let mut r = self.render.lock();
+            if idx < r.captured_rules.len() {
+                r.captured_rules.remove(idx);
+            }
+            (r.captured_rules.clone(), r.listening)
+        };
+        self.persist_rules_and_summary(&rules, listening);
+        self.sync_routing_and_broadcast();
+    }
+
+    fn handle_captured_alert(&self, raw_json: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+            return;
+        };
+        let sig = val
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let label = val
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if sig.is_empty() {
+            return;
+        }
+
+        let (rules, listening) = {
+            let mut r = self.render.lock();
+            if !r.special_mode || !r.listening {
+                return;
+            }
+            r.listening = false;
+            r.captured_rules.push(CapturedAlertRule {
+                signature: sig,
+                label: if label.is_empty() {
+                    "Captured Alert".into()
+                } else {
+                    label
+                },
+            });
+            r.captured_rules = dedup_rules(std::mem::take(&mut r.captured_rules));
+            (r.captured_rules.clone(), r.listening)
+        };
+
+        self.persist_rules_and_summary(&rules, listening);
+        self.sync_routing_and_broadcast();
     }
 
     fn ensure_backend_ready(&self, width: u32, height: u32) -> Result<(), String> {
@@ -200,22 +385,44 @@ impl AlertSourceState {
         let height = get_i64(settings, PROP_HEIGHT, 1080).clamp(128, 2160) as u32;
         let alert_url = get_str(settings, PROP_ALERT_URL).trim().to_string();
         let mute_audio = get_bool(settings, PROP_MUTE_AUDIO, false);
+        let special_mode = get_bool(settings, PROP_SPECIAL_LAYER, false);
+        let rules_raw = get_str(settings, PROP_CAPTURED_RULES_JSON);
 
-        let (prev_url, prev_mute, prev_w, prev_h, had_backend) = {
+        let (prev_url, prev_mute, prev_w, prev_h, had_backend, current_rules, current_listening) = {
             let mut r = self.render.lock();
-            let prev = (
-                r.alert_url.clone(),
-                r.mute_audio,
-                r.width,
-                r.height,
-                r.backend.is_some(),
-            );
+            let prev_url = r.alert_url.clone();
+            let prev_mute = r.mute_audio;
+            let prev_w = r.width;
+            let prev_h = r.height;
+            let had_backend = r.backend.is_some();
+
             r.width = width;
             r.height = height;
             r.alert_url = alert_url.clone();
             r.mute_audio = mute_audio;
-            prev
+            r.special_mode = special_mode;
+            if !special_mode {
+                r.listening = false;
+            }
+            if is_initial || !rules_raw.trim().is_empty() {
+                r.captured_rules = parse_rules_json(&rules_raw);
+            }
+            (
+                prev_url,
+                prev_mute,
+                prev_w,
+                prev_h,
+                had_backend,
+                r.captured_rules.clone(),
+                r.listening,
+            )
         };
+
+        set_str(
+            settings,
+            PROP_CAPTURED_TAGS_DISPLAY,
+            &format_tags_summary(&current_rules, current_listening),
+        );
 
         let size_changed = prev_w != width || prev_h != height;
         if let Err(err) = self.ensure_backend_ready(width, height) {
@@ -290,6 +497,7 @@ impl AlertSourceState {
         if status_changed || is_initial {
             set_str(settings, PROP_CONN_STATUS, &new_status);
         }
+        self.sync_routing_and_broadcast();
     }
 
     pub fn reload_page(&self) {
@@ -336,6 +544,7 @@ impl AlertSourceState {
 
         self.render.lock().last_status = status.clone();
         update_status_on_source(&self.source_ref, &status);
+        self.sync_routing_and_broadcast();
     }
 
     fn destroy_textures(r: &mut RenderState) {
@@ -416,6 +625,20 @@ pub fn detected_host_app() -> HostApp {
 }
 
 fn resolve_webview2_backend_dll() -> Option<PathBuf> {
+    if let Some(mod_dir) = current_module_dll_path().and_then(|p| p.parent().map(PathBuf::from)) {
+        for rel in [
+            mod_dir.join("backend_webview2_gpu.dll"),
+            mod_dir
+                .join("alert-backends")
+                .join("webview2-gpu")
+                .join("backend_webview2_gpu.dll"),
+        ] {
+            if rel.is_file() {
+                return Some(rel);
+            }
+        }
+    }
+
     let host_app = detected_host_app();
     let per_app_candidate = backend_dir_path_for(host_app).join("backend_webview2_gpu.dll");
     if per_app_candidate.is_file() {
@@ -431,19 +654,6 @@ fn resolve_webview2_backend_dll() -> Option<PathBuf> {
         }
     }
 
-    if let Some(mod_dir) = current_module_dll_path().and_then(|p| p.parent().map(PathBuf::from)) {
-        for rel in [
-            mod_dir.join("backend_webview2_gpu.dll"),
-            mod_dir
-                .join("alert-backends")
-                .join("webview2-gpu")
-                .join("backend_webview2_gpu.dll"),
-        ] {
-            if rel.is_file() {
-                return Some(rel);
-            }
-        }
-    }
     None
 }
 
@@ -452,14 +662,23 @@ unsafe extern "C" fn source_get_name(_type_data: *mut c_void) -> *const c_char {
 }
 
 unsafe extern "C" fn source_create(settings: *mut ObsData, source: *mut ObsSource) -> *mut c_void {
-    let state = Box::new(AlertSourceState::new(source));
+    let source_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+    let state = Arc::new(AlertSourceState::new(source_id, source));
+    active_sources_map()
+        .lock()
+        .insert(source_id, Arc::downgrade(&state));
     state.apply_settings(settings, true);
-    Box::into_raw(state).cast()
+    Arc::into_raw(state) as *mut c_void
 }
 
 unsafe extern "C" fn source_destroy(data: *mut c_void) {
     if !data.is_null() {
-        drop(Box::from_raw(data as *mut AlertSourceState));
+        let state = Arc::from_raw(data as *const AlertSourceState);
+        let id = state.id;
+        active_sources_map().lock().remove(&id);
+        let updates = shared_routing_registry().lock().remove(id);
+        broadcast_routing_updates(updates);
+        drop(state);
     }
 }
 
@@ -492,17 +711,26 @@ unsafe extern "C" fn source_video_tick(data: *mut c_void, seconds: f32) {
         return;
     }
     let state = &*(data as *mut AlertSourceState);
-    let mut r = state.render.lock();
-    let now = Instant::now();
-    let delta_ns = r
-        .last_tick_at
-        .map(|prev| now.saturating_duration_since(prev).as_nanos() as u64)
-        .unwrap_or_else(|| (seconds.max(0.0) * 1_000_000_000.0) as u64);
-    r.last_tick_at = Some(now);
+    let mut captured_msgs = Vec::new();
+    {
+        let mut r = state.render.lock();
+        let now = Instant::now();
+        let delta_ns = r
+            .last_tick_at
+            .map(|prev| now.saturating_duration_since(prev).as_nanos() as u64)
+            .unwrap_or_else(|| (seconds.max(0.0) * 1_000_000_000.0) as u64);
+        r.last_tick_at = Some(now);
 
-    if let Some(backend) = r.backend.as_mut() {
-        let vt = backend.vtable();
-        (vt.tick)(vt.instance, delta_ns);
+        if let Some(backend) = r.backend.as_mut() {
+            let vt = backend.vtable();
+            (vt.tick)(vt.instance, delta_ns);
+            while let Some(msg) = backend.poll_captured_alert() {
+                captured_msgs.push(msg);
+            }
+        }
+    }
+    for msg in captured_msgs {
+        state.handle_captured_alert(&msg);
     }
 }
 

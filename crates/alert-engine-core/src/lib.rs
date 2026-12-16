@@ -1,3 +1,4 @@
+pub mod alert_routing;
 pub mod backend_loader;
 pub mod plugin_settings;
 pub mod slobs_ui_patcher;

@@ -199,6 +199,47 @@ extern "C" fn abi_is_playing(inst: *mut c_void) -> bool {
     state.worker.as_ref().is_some_and(|w| w.is_playing())
 }
 
+extern "C" fn abi_set_filter_json(inst: *mut c_void, filter_json_utf8: *const c_char) -> i32 {
+    if inst.is_null() {
+        return ALERT_ERR_INVALID_ARG;
+    }
+    let state = unsafe { &*(inst as *const WebView2Backend) };
+    let Some(ref worker) = state.worker else {
+        return ALERT_ERR_NOT_READY;
+    };
+    let json = unsafe { c_str_to_string(filter_json_utf8) }.unwrap_or_default();
+    worker.send(WorkerCommand::SetFilterJson(json));
+    ALERT_OK
+}
+
+extern "C" fn abi_poll_captured_alert(
+    inst: *mut c_void,
+    out_json_utf8: *mut u8,
+    max_len: u32,
+) -> i32 {
+    if inst.is_null() || out_json_utf8.is_null() || max_len == 0 {
+        return 0;
+    }
+    let state = unsafe { &*(inst as *const WebView2Backend) };
+    let Some(ref worker) = state.worker else {
+        return 0;
+    };
+    let Some(msg) = worker.poll_captured_alert() else {
+        return 0;
+    };
+    let bytes = msg.as_bytes();
+    let max_copy = (max_len as usize).saturating_sub(1);
+    let mut copy_len = bytes.len().min(max_copy);
+    while copy_len > 0 && !msg.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_utf8, copy_len);
+        *out_json_utf8.add(copy_len) = 0;
+    }
+    copy_len as i32
+}
+
 extern "C" fn abi_destroy(inst: *mut c_void) {
     if !inst.is_null() {
         unsafe {
@@ -225,6 +266,8 @@ pub extern "C" fn create_alert_backend() -> *mut AlertBackendVTable {
         pull_audio_pcm: abi_pull_audio_pcm,
         get_capabilities: abi_get_capabilities,
         is_playing: abi_is_playing,
+        set_filter_json: abi_set_filter_json,
+        poll_captured_alert: abi_poll_captured_alert,
         destroy: abi_destroy,
     };
     Box::into_raw(Box::new(vtable))
