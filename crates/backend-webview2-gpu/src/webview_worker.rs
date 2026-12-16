@@ -402,7 +402,18 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     if (cfg.mode === 'passthrough' && !cfg.listening) {
       return true;
     }
-    var packets = splitPackets(rawData);
+    var textData = rawData;
+    if (typeof textData !== 'string') {
+      try {
+        if (textData && (textData instanceof ArrayBuffer || ArrayBuffer.isView(textData))) {
+          textData = new TextDecoder('utf-8').decode(textData);
+        }
+      } catch (_) {}
+    }
+    if (typeof textData !== 'string') {
+      return true;
+    }
+    var packets = splitPackets(textData);
     for (var i = 0; i < packets.length; i++) {
       var fp = extractAlertFingerprint(packets[i]);
       if (fp && !evaluateFingerprint(fp)) {
@@ -530,6 +541,82 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       return p;
     };
   }
+
+  // Universal DOM fallback for alerts playing <video>/<audio>/<img> animations directly.
+  function handleDomMediaNode(el, fromPlayEvent) {
+    try {
+      if (!el || !el.tagName) return false;
+      var tag = el.tagName.toUpperCase();
+      if (tag === 'SOURCE' && el.parentElement) {
+        return handleDomMediaNode(el.parentElement, fromPlayEvent);
+      }
+      if (tag !== 'VIDEO' && tag !== 'AUDIO' && tag !== 'IMG') return false;
+      var src = el.currentSrc || el.src || (el.getAttribute && el.getAttribute('src')) || '';
+      var mm = src.match(MEDIA_RE);
+      if (!mm || !mm[1]) return false;
+      var fname = mm[1].toLowerCase();
+      var mediaSig = 'media=' + fname;
+      if (cfg.listening && (Date.now() - lastCaptureMs > 1500)) {
+        emitCaptured({ signature: mediaSig, label: fname });
+        return false;
+      }
+      if (cfg.mode === 'exclude' && sigSet.has(mediaSig)) {
+        try {
+          if ('muted' in el) el.muted = true;
+          if ('pause' in el && fromPlayEvent) el.pause();
+          el.style.visibility = 'hidden';
+        } catch (_) {}
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  document.addEventListener('play', function (ev) {
+    if (cfg.listening || cfg.mode !== 'passthrough') {
+      handleDomMediaNode(ev && ev.target, true);
+    }
+  }, true);
+
+  try {
+    var obs = new MutationObserver(function (mutations) {
+      if (!cfg.listening && cfg.mode === 'passthrough') return;
+      for (var mi = 0; mi < mutations.length; mi++) {
+        var mut = mutations[mi];
+        if (mut.type === 'attributes') {
+          handleDomMediaNode(mut.target, false);
+        } else if (mut.addedNodes) {
+          for (var ai = 0; ai < mut.addedNodes.length; ai++) {
+            var n = mut.addedNodes[ai];
+            handleDomMediaNode(n, false);
+            if (n && n.querySelectorAll) {
+              var nested = n.querySelectorAll('video,audio,img,source');
+              for (var ni = 0; ni < nested.length; ni++) {
+                handleDomMediaNode(nested[ni], false);
+              }
+            }
+          }
+        }
+      }
+    });
+    if (document.documentElement) {
+      obs.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src']
+      });
+    } else {
+      window.addEventListener('DOMContentLoaded', function () {
+        obs.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['src']
+        });
+      });
+    }
+  } catch (_) {}
 
   patchMessageTarget(window.WebSocket);
   patchMessageTarget(window.EventSource);

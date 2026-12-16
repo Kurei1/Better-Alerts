@@ -404,7 +404,7 @@ impl AlertSourceState {
             if !special_mode {
                 r.listening = false;
             }
-            if is_initial || !rules_raw.trim().is_empty() {
+            if is_initial {
                 r.captured_rules = parse_rules_json(&rules_raw);
             }
             (
@@ -418,6 +418,11 @@ impl AlertSourceState {
             )
         };
 
+        set_str(
+            settings,
+            PROP_CAPTURED_RULES_JSON,
+            &serialize_rules_json(&current_rules),
+        );
         set_str(
             settings,
             PROP_CAPTURED_TAGS_DISPLAY,
