@@ -40,11 +40,12 @@ Once installed, **`alert-engine-host.dll`** and **`backend_webview2_gpu.dll`** r
 
 ## Network Connections & Privacy
 
-Better Alerts collects **zero analytics or telemetry**. Outbound network requests occur only in three places:
+Better Alerts collects **no usage telemetry, crash tracking, or personal data**. Outbound network requests occur only in four places:
 
 1. **Your Alert Endpoint URL:** Microsoft Edge WebView2 loads the exact `https://`, `http://`, `ws://`, `wss://`, or `file://` URL you configure in Source Properties.
-2. **Update Checks:** Clicking **Check for Updates** in Plugin Settings or `BetterAlerts-Setup.exe` queries `https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest`.
-3. **Explicit User Links:** Opening **GitHub**, **Support Dev**, or the Edge WebView2 download prompt when triggered by clicking a button.
+2. **One-Time Anonymous Install Counter (Installer Only):** When clicking **Install / Repair** in `BetterAlerts-Setup.exe` for the first time, the installer sends `{"app_id": "better-alerts"}` to `https://kurei.kureiuser.workers.dev/api/member-register`. The Worker computes a salted SHA-256 hash of the IP address and records only the anonymized hash plus Cloudflare's 2-letter GeoIP country code for unique install count/country stats (`member_registered` is saved in `%APPDATA%\better-alerts\setup-state.json` so subsequent installs skip this request).
+3. **Update Checks:** Clicking **Check for Updates** in Plugin Settings or `BetterAlerts-Setup.exe` queries `https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest`.
+4. **Explicit User Links:** Opening **GitHub**, **Support Dev**, or the Edge WebView2 download prompt when triggered by clicking a button.
 
 Sensitive query string parameters (such as `?token=...`, `key=...`, or `secret=...`) in alert endpoint URLs are masked in status readouts and logs.
 

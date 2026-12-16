@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alert_engine_core::backend_loader::backends_root_dir;
 use alert_engine_core::plugin_settings::{
-    app_root_dir, backend_dir_path_for, choose_initial_host_app, load_global_settings_for,
-    load_setup_state, save_global_settings_for, save_setup_state, settings_file_path_for,
-    HostApp, SetupStatePref, UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME,
-    PLUGIN_VERSION, SUPPORT_DEV_URL, check_for_updates,
+    app_root_dir, backend_dir_path_for, check_for_updates, choose_initial_host_app,
+    load_global_settings_for, load_setup_state, register_install_member, save_global_settings_for,
+    save_setup_state, settings_file_path_for, HostApp, SetupStatePref, UpdateCheckResult,
+    GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use alert_engine_core::slobs_ui_patcher::{
     ensure_streamlabs_ui_patched, restore_streamlabs_ui, PatchStatus,
@@ -152,6 +152,7 @@ struct SetupState {
     obs_installed: bool,
     launch_after_install: bool,
     close_after_install: bool,
+    member_registered: bool,
     rows: Vec<StatusRow>,
     footer_text: String,
     footer_tone: DotColor,
@@ -196,6 +197,7 @@ impl SetupState {
             obs_installed,
             launch_after_install: pref.open_app_after_install,
             close_after_install: pref.close_setup_after_install,
+            member_registered: pref.member_registered,
             rows: Vec::new(),
             footer_text: format!(
                 "Target: {}  •  GitHub: {GITHUB_REPO}",
@@ -235,6 +237,7 @@ impl SetupState {
             obs_dir: Some(self.obs_path.clone()),
             open_app_after_install: self.launch_after_install,
             close_setup_after_install: self.close_after_install,
+            member_registered: self.member_registered,
         };
         let _ = save_setup_state(&pref);
     }
@@ -855,6 +858,12 @@ fn perform_install(hwnd: HWND, state: &mut SetupState) -> Result<String, String>
 
     ensure_target_app_closed(hwnd, app)?;
 
+    let reg_handle = if !state.member_registered {
+        Some(std::thread::spawn(register_install_member))
+    } else {
+        None
+    };
+
     let (host_bytes, wv2_bytes) = load_payload_dlls()?;
 
     let host_dst = host_plugin_path(app, &app_dir);
@@ -891,6 +900,12 @@ fn perform_install(hwnd: HWND, state: &mut SetupState) -> Result<String, String>
         },
         HostApp::Obs => "OBS Studio loads native sources automatically (no UI patch required).".to_string(),
     };
+
+    if let Some(handle) = reg_handle {
+        if matches!(handle.join(), Ok(true)) {
+            state.member_registered = true;
+        }
+    }
 
     state.persist_pref();
     Ok(format!(

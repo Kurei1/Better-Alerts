@@ -12,6 +12,8 @@ pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/Kurei1/Better-Alerts/releases";
 pub const SUPPORT_DEV_URL: &str = "https://kurei.kureiuser.workers.dev";
+pub const MEMBER_REGISTER_URL: &str = "https://kurei.kureiuser.workers.dev/api/member-register";
+pub const MEMBER_APP_ID: &str = "better-alerts";
 
 fn default_true() -> bool {
     true
@@ -129,6 +131,8 @@ pub struct SetupStatePref {
     pub open_app_after_install: bool,
     #[serde(default = "default_true")]
     pub close_setup_after_install: bool,
+    #[serde(default)]
+    pub member_registered: bool,
 }
 
 impl Default for SetupStatePref {
@@ -139,6 +143,7 @@ impl Default for SetupStatePref {
             obs_dir: None,
             open_app_after_install: true,
             close_setup_after_install: true,
+            member_registered: false,
         }
     }
 }
@@ -371,6 +376,39 @@ pub fn check_for_updates() -> UpdateCheckResult {
                 latest_version: latest_clean,
             }
         }
+    })
+}
+
+/// Registers this install once via Cloudflare Worker, which hashes the client IP with SHA-256
+/// and reads Cloudflare's 2-letter GeoIP country code for `app_members` deduplication.
+/// Returns `true` on HTTP 2xx; never panics or blocks installation on network failure.
+pub fn register_install_member() -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+
+    rt.block_on(async {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .user_agent("okhttp/4.12.0")
+            .build()
+        else {
+            return false;
+        };
+
+        let Ok(resp) = client
+            .post(MEMBER_REGISTER_URL)
+            .json(&serde_json::json!({ "app_id": MEMBER_APP_ID }))
+            .send()
+            .await
+        else {
+            return false;
+        };
+
+        resp.status().is_success()
     })
 }
 
