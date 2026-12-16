@@ -3,6 +3,8 @@ use alert_engine_core::backend_loader::LoadedBackend;
 use alert_engine_core::slobs_ui_patcher::patch_asar_file;
 use std::ffi::{c_void, CString};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::core::Interface;
@@ -240,6 +242,91 @@ fn verify_webview2() -> Result<(), String> {
         drop(wv2);
     }
 
-    println!("WEBVIEW2 GPU CHECK PASSED (2/2 load/unload passes)");
+    verify_capture_e2e(&wv2_dll, host_ptr)?;
+    println!("WEBVIEW2 GPU CHECK PASSED (2/2 load/unload passes + live capture)");
+    Ok(())
+}
+
+fn verify_capture_e2e(wv2_dll: &PathBuf, host_ptr: *mut c_void) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("TcpListener bind failed: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = std::sync::Arc::clone(&done);
+    let srv = std::thread::spawn(move || {
+        while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut req_buf = [0u8; 1024];
+                    let n = s.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.starts_with("GET /sse") {
+                        let pkt = r#"42["event",{"for":"streamlabs","type":"donation","message":[{"name":"Kevin","amount":92}]}]"#;
+                        let body = format!("data: {pkt}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}"
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        std::thread::sleep(Duration::from_millis(150));
+                    } else {
+                        let html = r#"<!doctype html><html><body><script>
+const es = new EventSource('/sse');
+es.onmessage = function(ev) { document.body.setAttribute('data-ev', ev.data); };
+</script></body></html>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut wv2 = LoadedBackend::load("webview2-gpu", wv2_dll)?;
+    let rc = wv2.init(host_ptr, 320, 180, 60);
+    if rc != ALERT_OK {
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+        return Err(format!("capture test init returned {rc}"));
+    }
+    let set_rc = wv2.set_filter_json(r#"{"mode":"allow_only","listening":true,"signatures":[]}"#);
+    if set_rc != ALERT_OK {
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+        return Err(format!("set_filter_json returned {set_rc}"));
+    }
+    let url = CString::new(format!("http://{addr}/")).unwrap();
+    let empty_json = CString::new("{}").unwrap();
+    let vt = wv2.vtable();
+    (vt.play)(vt.instance, url.as_ptr(), empty_json.as_ptr(), true);
+
+    let mut captured: Option<String> = None;
+    for _ in 0..80 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(msg) = wv2.poll_captured_alert() {
+            captured = Some(msg);
+            break;
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(wv2);
+    let _ = srv.join();
+
+    let cap = captured.ok_or("Timed out waiting for WebView2 alert capture event")?;
+    if !cap.contains("donation") {
+        return Err(format!("Expected captured alert to include 'donation', got: {cap}"));
+    }
+    println!("  Live WebView2 capture E2E verified: {cap}");
     Ok(())
 }

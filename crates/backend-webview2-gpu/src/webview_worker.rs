@@ -14,7 +14,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2WebMessageReceivedEventArgs, COREWEBVIEW2_COLOR,
 };
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
     NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
 };
@@ -97,9 +98,23 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
 
   var cfg = { mode: 'passthrough', listening: false, signatures: [] };
   var sigSet = new Set();
+  var lastCaptureMs = 0;
 
   function refreshSigSet() {
     sigSet = new Set(Array.isArray(cfg.signatures) ? cfg.signatures : []);
+  }
+
+  function forwardToFrames(nextCfg) {
+    try {
+      var frames = document.querySelectorAll('iframe');
+      for (var i = 0; i < frames.length; i++) {
+        try {
+          if (frames[i].contentWindow) {
+            frames[i].contentWindow.postMessage({ __ba_set_filter: nextCfg }, '*');
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
   window.__baSetFilter = function (next) {
@@ -110,12 +125,34 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       signatures: Array.isArray(next.signatures) ? next.signatures : []
     };
     refreshSigSet();
+    forwardToFrames(cfg);
   };
 
+  window.addEventListener('message', function (ev) {
+    var d = ev && ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.__ba_set_filter) {
+      window.__baSetFilter(d.__ba_set_filter);
+      return;
+    }
+    if (d.__ba_capture_fwd && window.top === window && window.chrome && window.chrome.webview) {
+      try {
+        window.chrome.webview.postMessage(JSON.stringify({
+          __ba_captured: true,
+          signature: String(d.__ba_capture_fwd.signature || ''),
+          label: String(d.__ba_capture_fwd.label || '')
+        }));
+      } catch (_) {}
+    }
+  });
+
   var IGNORE_SOCKET_EVENTS = new Set([
-    'ping', 'pong', 'heartbeat', 'hb', 'keepalive', 'status', 'connected', 'disconnect',
-    'authenticated', 'auth', 'config', 'settings', 'roomuser', 'viewercount', 'viewer_count',
-    'viewers', 'chat', 'chatmessage', 'member', 'like', 'follow_count', 'stats', 'ack', 'sync'
+    'ping', 'pong', 'heartbeat', 'hb', 'keepalive', 'status', 'connected', 'connect',
+    'disconnect', 'authenticated', 'auth', 'config', 'settings', 'roomuser', 'viewercount',
+    'viewer_count', 'viewers', 'chat', 'chatmessage', 'member', 'like', 'follow_count',
+    'stats', 'ack', 'sync', 'pusher:ping', 'pusher:pong', 'pusher:connection_established',
+    'pusher_internal:subscription_succeeded', 'macro_sync', 'mute', 'unmute', 'pause', 'unpause',
+    'alertplaying', 'alertplayed', 'playing', 'played', 'done', 'finished'
   ]);
 
   var VOLATILE_KEYS = new Set([
@@ -125,19 +162,40 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     'sender', 'sendername', 'viewer', 'from', 'author', 'avatar', 'profilepicture',
     'profilepictureurl', 'avatarurl', 'message', 'msg', 'comment', 'text', 'body',
     'formattedamount', 'formatted_amount', 'repeatcount', 'repeat_count', 'combo', 'count',
-    'execid', 'executionid', 'execution_id', 'hash', 'checksum'
+    'execid', 'executionid', 'execution_id', 'hash', 'checksum', 'event_id', 'eventid',
+    'isTest', 'istest', 'test', 'simulated'
   ]);
 
   var PRIORITY_KEYS = [
-    'type', 'event', 'eventtype', 'event_type', 'listener', 'actionname', 'action_name',
-    'giftname', 'gift_name', 'alertname', 'alert_name', 'variation', 'variationname',
-    'variation_name', 'variationid', 'variation_id', 'actionid', 'action_id',
-    'screenactionid', 'screen_action_id', 'giftid', 'gift_id', 'alertid', 'alert_id',
-    'ruleid', 'rule_id', 'trigger', 'command', 'templateid', 'template_id', 'condition'
+    'for', 'type', 'event', 'eventtype', 'event_type', 'listener', 'alert_type', 'alerttype',
+    'actionname', 'action_name', 'giftname', 'gift_name', 'alertname', 'alert_name',
+    'variation', 'variationname', 'variation_name', 'variationid', 'variation_id',
+    'actionid', 'action_id', 'screenactionid', 'screen_action_id', 'giftid', 'gift_id',
+    'alertid', 'alert_id', 'ruleid', 'rule_id', 'trigger', 'command', 'templateid',
+    'template_id', 'condition', 'currency'
   ];
 
   var IDENTITY_PARENTS = new Set(['gift', 'variation', 'alert', 'action', 'effect', 'item', 'reward', 'sticker']);
   var MEDIA_RE = /\/([^\/?#]+\.(?:webm|mp4|mov|m4v|gif|webp|png|jpg|jpeg|mp3|wav|ogg|flac|m4a))(?:$|[?#])/i;
+
+  function splitPackets(raw) {
+    if (typeof raw !== 'string') return [];
+    var trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.indexOf('\x1e') !== -1) {
+      return trimmed.split('\x1e');
+    }
+    if (/^\d+:/.test(trimmed)) {
+      var out = [];
+      var re = /\d+:(\d*(?:42[\s\S]*?|{[\s\S]*?}|\[[\s\S]*?\]))(?=\d+:|$)/g;
+      var m;
+      while ((m = re.exec(trimmed)) !== null) {
+        out.push(m[1]);
+      }
+      if (out.length > 0) return out;
+    }
+    return [trimmed];
+  }
 
   function parsePayload(raw) {
     if (typeof raw !== 'string') return null;
@@ -147,14 +205,13 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     }
     var sockEvent = null;
     var payload = null;
-    if (s.indexOf('42') === 0) {
-      var bracket = s.indexOf('[');
-      if (bracket === -1) return null;
+    var sio = s.match(/^42\d*(?:\/[^,\[]+,)?(\[[\s\S]*\])$/);
+    if (sio) {
       try {
-        var arr = JSON.parse(s.slice(bracket));
+        var arr = JSON.parse(sio[1]);
         if (!Array.isArray(arr) || arr.length === 0) return null;
         if (typeof arr[0] === 'string') sockEvent = arr[0];
-        payload = arr.length > 1 ? arr[1] : null;
+        payload = arr.length > 1 ? arr[1] : {};
       } catch (_) {
         return null;
       }
@@ -188,7 +245,17 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     function walk(node, parentKey, depth) {
       if (depth > 6 || node === null || node === undefined) return;
       if (typeof node === 'string') {
-        var mm = node.match(MEDIA_RE);
+        var ns = node.trim();
+        if (ns && (ns.charAt(0) === '{' || ns.charAt(0) === '[') && depth < 4) {
+          try {
+            var nested = JSON.parse(ns);
+            if (nested && typeof nested === 'object') {
+              walk(nested, parentKey, depth + 1);
+              return;
+            }
+          } catch (_) {}
+        }
+        var mm = ns.match(MEDIA_RE);
         if (mm && mm[1]) {
           var mf = mm[1].toLowerCase();
           if (mediaFiles.indexOf(mf) === -1 && mediaFiles.length < 3) {
@@ -209,6 +276,14 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
         var k = keys[j];
         var kl = k.toLowerCase();
         var v = node[k];
+        if (kl === 'message' && Array.isArray(v)) {
+          walk(v, kl, depth + 1);
+          continue;
+        }
+        if ((kl === 'data' || kl === 'payload') && typeof v === 'string') {
+          walk(v, kl, depth + 1);
+          continue;
+        }
         if (VOLATILE_KEYS.has(kl)) continue;
 
         if (typeof v === 'string') {
@@ -273,8 +348,7 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     var signature = parts.join('|').slice(0, 320);
     var label = kv.actionname || kv.action_name || kv.giftname || kv.gift_name ||
       kv.alertname || kv.alert_name || kv.variationname || kv.variation_name ||
-      kv.gift_name || kv.variation_name || kv.action_name ||
-      kv.gift_name || kv.gift_id || '';
+      kv.alert_type || kv.alerttype || '';
     if (!label) {
       var namedKey = extraKeys.find(function (k) { return /_name$/.test(k); });
       if (namedKey) label = kv[namedKey];
@@ -293,25 +367,26 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     return { signature: signature, label: label };
   }
 
-  function handleIncomingData(rawData) {
-    if (cfg.mode === 'passthrough' && !cfg.listening) {
-      return true;
-    }
-    var fp = extractAlertFingerprint(rawData);
-    if (!fp) {
-      return true;
-    }
+  function emitCaptured(fp) {
+    cfg.listening = false;
+    lastCaptureMs = Date.now();
+    try {
+      if (window.top === window && window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({
+          __ba_captured: true,
+          signature: fp.signature,
+          label: fp.label
+        }));
+      } else if (window.top) {
+        window.top.postMessage({ __ba_capture_fwd: fp }, '*');
+      }
+    } catch (_) {}
+  }
+
+  function evaluateFingerprint(fp) {
+    if (!fp) return true;
     if (cfg.listening) {
-      cfg.listening = false;
-      try {
-        if (window.chrome && window.chrome.webview) {
-          window.chrome.webview.postMessage(JSON.stringify({
-            __ba_captured: true,
-            signature: fp.signature,
-            label: fp.label
-          }));
-        }
-      } catch (_) {}
+      emitCaptured(fp);
       return true;
     }
     if (cfg.mode === 'allow_only') {
@@ -319,6 +394,20 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     }
     if (cfg.mode === 'exclude') {
       return !sigSet.has(fp.signature);
+    }
+    return true;
+  }
+
+  function handleIncomingData(rawData) {
+    if (cfg.mode === 'passthrough' && !cfg.listening) {
+      return true;
+    }
+    var packets = splitPackets(rawData);
+    for (var i = 0; i < packets.length; i++) {
+      var fp = extractAlertFingerprint(packets[i]);
+      if (fp && !evaluateFingerprint(fp)) {
+        return false;
+      }
     }
     return true;
   }
@@ -373,6 +462,73 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
         };
       }
     }
+  }
+
+  // Fallback for Socket.IO HTTP polling / long-poll JSON endpoints.
+  if (window.XMLHttpRequest && XMLHttpRequest.prototype && !XMLHttpRequest.prototype.__baPatchedXhr) {
+    XMLHttpRequest.prototype.__baPatchedXhr = true;
+    var origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function () {
+      this.addEventListener('readystatechange', function () {
+        if (this.readyState === 4 && this.status === 200) {
+          if (cfg.listening || cfg.mode !== 'passthrough') {
+            try {
+              if (!this.responseType || this.responseType === '' || this.responseType === 'text') {
+                handleIncomingData(this.responseText);
+              }
+            } catch (_) {}
+          }
+        }
+      });
+      return origSend.apply(this, arguments);
+    };
+  }
+
+  // Fallback for widgets triggering media elements directly without WS JSON.
+  if (window.HTMLMediaElement && HTMLMediaElement.prototype && !HTMLMediaElement.prototype.__baPatchedPlay) {
+    HTMLMediaElement.prototype.__baPatchedPlay = true;
+    var origMediaPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      try {
+        var src = this.currentSrc || this.src || '';
+        var mm = src.match(MEDIA_RE);
+        if (mm && mm[1]) {
+          var fname = mm[1].toLowerCase();
+          var mediaSig = 'media=' + fname;
+          if (cfg.listening && (Date.now() - lastCaptureMs > 1500)) {
+            emitCaptured({ signature: mediaSig, label: fname });
+          } else if (cfg.mode === 'allow_only' && sigSet.has(mediaSig)) {
+            this.muted = false;
+          } else if (cfg.mode === 'exclude' && sigSet.has(mediaSig)) {
+            this.muted = true;
+            return Promise.resolve();
+          }
+        }
+      } catch (_) {}
+      return origMediaPlay.apply(this, arguments);
+    };
+  }
+
+  // Fallback for widgets fetching events over fetch().
+  if (typeof window.fetch === 'function' && !window.__baPatchedFetch) {
+    window.__baPatchedFetch = true;
+    var origFetch = window.fetch;
+    window.fetch = function () {
+      var p = origFetch.apply(this, arguments);
+      if (cfg.listening) {
+        p.then(function (resp) {
+          try {
+            if (!resp || !resp.ok) return;
+            var ct = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+            if (ct.indexOf('json') === -1 && ct.indexOf('text') === -1) return;
+            resp.clone().text().then(function (txt) {
+              if (cfg.listening && txt) handleIncomingData(txt);
+            }).catch(function () {});
+          } catch (_) {}
+        }).catch(function () {});
+      }
+      return p;
+    };
   }
 
   patchMessageTarget(window.WebSocket);
@@ -499,6 +655,7 @@ struct StaState {
     pending_url: Option<String>,
     pending_muted: bool,
     pending_filter_json: Option<String>,
+    init_script_ready: bool,
     captured_queue: Arc<Mutex<VecDeque<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -506,24 +663,28 @@ struct StaState {
 impl StaState {
     fn navigate_or_queue(&mut self, url: String) {
         self.pending_url = Some(url.clone());
-        if let Some(ref wv) = self.webview {
-            if url.trim().is_empty() {
-                let html = HSTRING::from(INLINE_TEST_HTML);
-                let _ = unsafe { wv.NavigateToString(&html) };
-            } else {
-                let wurl = HSTRING::from(url.trim());
-                let _ = unsafe { wv.Navigate(&wurl) };
+        if self.init_script_ready {
+            if let Some(ref wv) = self.webview {
+                if url.trim().is_empty() {
+                    let html = HSTRING::from(INLINE_TEST_HTML);
+                    let _ = unsafe { wv.NavigateToString(&html) };
+                } else {
+                    let wurl = HSTRING::from(url.trim());
+                    let _ = unsafe { wv.Navigate(&wurl) };
+                }
+                self.pending_url = None;
             }
-            self.pending_url = None;
         }
     }
 
     fn stop_playback(&mut self) {
         self.pending_url = Some("about:blank".to_string());
-        if let Some(ref wv) = self.webview {
-            let blank = HSTRING::from("about:blank");
-            let _ = unsafe { wv.Navigate(&blank) };
-            self.pending_url = None;
+        if self.init_script_ready {
+            if let Some(ref wv) = self.webview {
+                let blank = HSTRING::from("about:blank");
+                let _ = unsafe { wv.Navigate(&blank) };
+                self.pending_url = None;
+            }
         }
         self.surface.clear_transparent();
     }
@@ -540,7 +701,9 @@ impl StaState {
     fn apply_filter_json(&mut self, json: String) {
         self.pending_filter_json = Some(json.clone());
         if let Some(ref wv) = self.webview {
-            let script = format!("window.__baSetFilter && window.__baSetFilter({json});");
+            let script = format!(
+                "if (typeof window.__baSetFilter !== 'function') {{ {ALERT_FILTER_INIT_SCRIPT} }} window.__baSetFilter && window.__baSetFilter({json});"
+            );
             let hscript = HSTRING::from(script);
             let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
             let _ = unsafe { wv.ExecuteScript(&hscript, &done) };
@@ -766,6 +929,7 @@ unsafe fn init_sta_components(
         pending_url: None,
         pending_muted: false,
         pending_filter_json: None,
+        init_script_ready: false,
         captured_queue,
         last_error,
     })
@@ -848,8 +1012,6 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                 if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
                                     let _ = wv8.SetIsMuted(sta.pending_muted);
                                 }
-                                let init_js = HSTRING::from(ALERT_FILTER_INIT_SCRIPT);
-                                let _ = wv.AddScriptToExecuteOnDocumentCreated(&init_js, None);
 
                                 let cap_q = Arc::clone(&sta.captured_queue);
                                 let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
@@ -924,14 +1086,39 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                 let mut nav_token = std::mem::zeroed();
                                 let _ = wv.add_NavigationCompleted(&nav_handler, &mut nav_token);
 
-                                let pending = sta.pending_url.take();
-                                let pending_filter = sta.pending_filter_json.clone();
+                                let sta_script_weak = Rc::downgrade(&sta_ref2);
+                                let script_handler =
+                                    AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                                        Box::new(move |_res, _id| {
+                                            if let Some(sr) = sta_script_weak.upgrade() {
+                                                let mut st = sr.borrow_mut();
+                                                st.init_script_ready = true;
+                                                if let Some(cfg_json) =
+                                                    st.pending_filter_json.clone()
+                                                {
+                                                    st.apply_filter_json(cfg_json);
+                                                }
+                                                if let Some(u) = st.pending_url.take() {
+                                                    st.navigate_or_queue(u);
+                                                }
+                                            }
+                                            Ok(())
+                                        }),
+                                    );
+                                let init_js = HSTRING::from(ALERT_FILTER_INIT_SCRIPT);
+                                let reg_res = wv.AddScriptToExecuteOnDocumentCreated(
+                                    &init_js,
+                                    &script_handler,
+                                );
                                 sta.webview = Some(wv);
-                                if let Some(cfg_json) = pending_filter {
-                                    sta.apply_filter_json(cfg_json);
-                                }
-                                if let Some(u) = pending {
-                                    sta.navigate_or_queue(u);
+                                if reg_res.is_err() {
+                                    sta.init_script_ready = true;
+                                    if let Some(cfg_json) = sta.pending_filter_json.clone() {
+                                        sta.apply_filter_json(cfg_json);
+                                    }
+                                    if let Some(u) = sta.pending_url.take() {
+                                        sta.navigate_or_queue(u);
+                                    }
                                 }
                             }
                             sta.controller = Some(ctrl);
