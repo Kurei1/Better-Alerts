@@ -1,0 +1,65 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | :white_check_mark: Yes |
+| `< 0.1.0` | :x: No |
+
+---
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for security vulnerabilities, memory safety bugs in the `libobs` host DLL, or ASAR patching issues.
+
+Instead, submit a private report through GitHub Security Advisories:
+- **[Report a Security Vulnerability](https://github.com/Kurei1/Better-Alerts/security/advisories/new)**
+
+When reporting, please include:
+1. Better Alerts version and host app (**Streamlabs Desktop** or **OBS Studio** version).
+2. Exact steps or sample payload/URL needed to reproduce the issue.
+3. Expected vs. actual behavior (and any crash dump/logs if applicable).
+
+---
+
+## Why the Installer Requests Administrator (UAC) Access
+
+**`BetterAlerts-Setup.exe`** embeds an Administrator UAC manifest because default installations of **Streamlabs Desktop** and **OBS Studio** live inside protected Windows `Program Files` directories:
+
+- `C:\Program Files\Streamlabs OBS\...`
+- `C:\Program Files\obs-studio\...`
+
+Elevated privileges are used **only** during **Install / Repair** and **Uninstall** to:
+1. Copy or remove `alert-engine-host.dll` inside the target application's `obs-plugins\64bit\` directory.
+2. For **Streamlabs Desktop only**, create a clean backup (`resources\app.asar.bak`), patch UI entries inside `resources\app.asar`, and manage the sibling `force-local-bundles` marker file.
+
+Once installed, **`alert-engine-host.dll`** and **`backend_webview2_gpu.dll`** run inside Streamlabs Desktop or OBS Studio at **standard user privileges** — no background service, kernel driver, scheduled task, or Windows startup entry is ever installed.
+
+---
+
+## Network Connections & Privacy
+
+Better Alerts collects **zero analytics or telemetry**. Outbound network requests occur only in three places:
+
+1. **Your Alert Endpoint URL:** Microsoft Edge WebView2 loads the exact `https://`, `http://`, `ws://`, `wss://`, or `file://` URL you configure in Source Properties.
+2. **Update Checks:** Clicking **Check for Updates** in Plugin Settings or `BetterAlerts-Setup.exe` queries `https://api.github.com/repos/Kurei1/Better-Alerts/releases/latest`.
+3. **Explicit User Links:** Opening **GitHub**, **Support Dev**, or the Edge WebView2 download prompt when triggered by clicking a button.
+
+Sensitive query string parameters (such as `?token=...`, `key=...`, or `secret=...`) in alert endpoint URLs are masked in status readouts and logs.
+
+---
+
+## Verifying Downloads & Reproducible Builds
+
+Every release publishes a `BetterAlerts-Setup.exe.sha256` checksum alongside `BetterAlerts-Setup.exe` so you can verify file integrity locally in PowerShell before running it:
+
+```powershell
+Get-FileHash .\BetterAlerts-Setup.exe -Algorithm SHA256
+```
+
+You can also inspect `.github/workflows/release.yml` or build cleanly from the locked dependency graph (`Cargo.lock`) on Windows:
+
+```powershell
+.\scripts\build-release.ps1
+```

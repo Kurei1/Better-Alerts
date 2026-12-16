@@ -19,7 +19,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/Kurei1/Better-Alerts?style=for-the-badge&logo=github&color=F59E0B&label=Stars&cacheSeconds=3600)](https://github.com/Kurei1/Better-Alerts/stargazers)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/kurei1)
 
-[Project Page & Support](https://kurei.kureiuser.workers.dev/) · [Download Latest Release](https://github.com/Kurei1/Better-Alerts/releases/latest) · [Report a Bug](https://github.com/Kurei1/Better-Alerts/issues)
+[Project Page & Support](https://kurei.kureiuser.workers.dev/) · [Download Latest Release](https://github.com/Kurei1/Better-Alerts/releases/latest) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Report a Bug](https://github.com/Kurei1/Better-Alerts/issues)
 
 </div>
 
@@ -36,14 +36,55 @@ Everything renders locally on your GPU via **Microsoft Edge WebView2** + **Direc
 ## Installation & Uninstall
 
 ### 1-Click Installer (Recommended)
-1. Download the latest **`BetterAlerts-Setup.exe`** from [GitHub Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
-2. Double-click **`BetterAlerts-Setup.exe`** (accept the Windows Administrator UAC prompt).
+1. Download the latest **`BetterAlerts-Setup.exe`** (and optional **`BetterAlerts-Setup.exe.sha256`**) from [GitHub Releases](https://github.com/Kurei1/Better-Alerts/releases/latest).
+2. Double-click **`BetterAlerts-Setup.exe`** and accept the Windows Administrator UAC prompt.
 3. Choose **Streamlabs Desktop** or **OBS Studio** at the top (smartly remembers your installed/last-used target) and verify the auto-detected folder.
 4. Click **Install / Repair** (optionally toggle the remembered **Open `<App>` after installing** and **Close installer after installing** checkboxes, both on by default).
 5. In Streamlabs Desktop or OBS Studio, click **Add Source (+)** → **Better Alerts**.
 
-### Clean Uninstall
-Open **`BetterAlerts-Setup.exe`**, select the target app (**Streamlabs Desktop** or **OBS Studio**), and click **Uninstall** — it cleanly removes only that target's plugin DLL and data folder (and for Streamlabs Desktop, restores your original `resources/app.asar` from `app.asar.bak` and removes `force-local-bundles`).
+> [!NOTE]
+> **Why Administrator Access Is Required**
+>
+> Streamlabs Desktop (`C:\Program Files\Streamlabs OBS\`) and OBS Studio (`C:\Program Files\obs-studio\`) install into protected `Program Files` directories by default, so **`BetterAlerts-Setup.exe`** requests Windows Administrator (UAC) elevation **only** during Install / Repair and Uninstall to copy/remove `alert-engine-host.dll` and (for Streamlabs Desktop) back up and patch `resources\app.asar`.
+>
+> Once installed, the Better Alerts plugin DLLs run inside Streamlabs Desktop or OBS Studio at **standard user privileges** with no background service, driver, or startup entry. See [SECURITY.md](SECURITY.md) for full details.
+
+### Verify Download (SHA-256)
+Every release publishes **`BetterAlerts-Setup.exe.sha256`** alongside the binary. In PowerShell, verify that the computed SHA-256 matches the published `.sha256` file before running:
+
+```powershell
+$expected = (Get-Content .\BetterAlerts-Setup.exe.sha256).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)[0].ToUpperInvariant()
+$actual = (Get-FileHash .\BetterAlerts-Setup.exe -Algorithm SHA256).Hash
+"Match: $($actual -eq $expected) ($actual)"
+```
+
+### Modified & Created Files
+The installer only touches the selected host app (`Streamlabs Desktop` **or** `OBS Studio`) and keeps user settings isolated under `%APPDATA%\better-alerts\`:
+
+| Target | Path | Purpose |
+| :--- | :--- | :--- |
+| **Streamlabs Desktop** | `<Streamlabs>\resources\app.asar.unpacked\node_modules\obs-studio-node\obs-plugins\64bit\alert-engine-host.dll` | Native `libobs` host source plugin |
+| **Streamlabs Desktop** | `<Streamlabs>\resources\app.asar` | Patched UI bundle registering `Better Alerts` + `fas fa-globe` icon |
+| **Streamlabs Desktop** | `<Streamlabs>\resources\app.asar.bak` | Untouched backup of your original `app.asar` for clean restore |
+| **Streamlabs Desktop** | `<Streamlabs>\force-local-bundles` | Empty marker ensuring Streamlabs loads local `resources\app.asar` |
+| **OBS Studio** | `<OBS>\obs-plugins\64bit\alert-engine-host.dll` | Native `libobs` host source plugin (no UI patching needed) |
+| **Streamlabs User Data** | `%APPDATA%\better-alerts\streamlabs\` | Contains `settings.json` and `webview2-gpu\{backend_webview2_gpu.dll, version.json, userdata\}` |
+| **OBS User Data** | `%APPDATA%\better-alerts\obs\` | Contains `settings.json` and `webview2-gpu\{backend_webview2_gpu.dll, version.json, userdata\}` |
+| **Installer State** | `%APPDATA%\better-alerts\setup-state.json` | Remembers selected target mode, custom paths, and post-install checkboxes |
+
+### Uninstall Process
+
+#### Option A: 1-Click Uninstall (Recommended)
+1. Close Streamlabs Desktop or OBS Studio (the uninstaller also checks and prompts if running).
+2. Open **`BetterAlerts-Setup.exe`**, select **Streamlabs Desktop** or **OBS Studio**, and click **Uninstall**.
+3. For **Streamlabs Desktop**, it restores `resources\app.asar` from `resources\app.asar.bak`, deletes `app.asar.bak` and `force-local-bundles`, removes `alert-engine-host.dll`, and deletes `%APPDATA%\better-alerts\streamlabs\`.
+4. For **OBS Studio**, it removes `<OBS>\obs-plugins\64bit\alert-engine-host.dll` and deletes `%APPDATA%\better-alerts\obs\`.
+
+#### Option B: Manual Uninstall
+1. Close Streamlabs Desktop or OBS Studio completely.
+2. **Streamlabs Desktop:** Delete `alert-engine-host.dll` from `resources\app.asar.unpacked\node_modules\obs-studio-node\obs-plugins\64bit\`, delete `<Streamlabs>\force-local-bundles`, and rename `resources\app.asar.bak` back to `resources\app.asar` (replacing the patched file).
+3. **OBS Studio:** Delete `obs-plugins\64bit\alert-engine-host.dll`.
+4. Delete `%APPDATA%\better-alerts\streamlabs\` (or `obs\`), or remove the entire `%APPDATA%\better-alerts\` folder to also clear `setup-state.json`.
 
 ---
 
@@ -98,17 +139,21 @@ Persisted separately per app so Streamlabs and OBS never mix settings or caches 
 - **Visual Studio Build Tools** (Desktop development with C++ & Windows 10/11 SDK for `rc.exe` / MSVC linker)
 - **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10)
 
-### Steps
+### Steps (Reproducible Locked Build)
+`Cargo.lock` is committed so local builds and [GitHub Actions CI](.github/workflows/release.yml) resolve identical dependency versions:
+
 ```powershell
 git clone https://github.com/Kurei1/Better-Alerts.git
 cd Better-Alerts
 
-# Run workspace unit tests
-cargo test --workspace
+# Run workspace unit tests with locked dependencies
+cargo test --workspace --release --locked
 
-# Build release DLLs + self-contained "to share\BetterAlerts-Setup.exe"
+# Build release DLLs, "to share\BetterAlerts-Setup.exe", and "BetterAlerts-Setup.exe.sha256"
 .\scripts\build-release.ps1
 ```
+
+Automated clean-room builds on `windows-latest` also publish `BetterAlerts-Setup.exe` and `BetterAlerts-Setup.exe.sha256` via [`.github/workflows/release.yml`](.github/workflows/release.yml). See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

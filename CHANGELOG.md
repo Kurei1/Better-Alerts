@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to **Better Alerts** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased]
+
+- Nothing queued yet.
+
+---
+
+## [0.1.0] - 2026-12-16
+
+### Added
+- **WebView2 GPU Rendering Engine (`backend_webview2_gpu.dll`):** Hardware-accelerated Microsoft Edge WebView2 (`ICoreWebView2CompositionController`) rendered through DirectComposition and captured zero-copy via Windows Graphics Capture into a premultiplied-alpha (`OBS_EFFECT_PREMULTIPLIED_ALPHA`) D3D11 shared texture.
+- **Native `libobs` Source Plugin (`alert-engine-host.dll`):** Exposes **Better Alerts** (`1920 × 1080` default canvas, configurable `128`–`3840` × `128`–`2160`) with `Alert URL`, `Width`, `Height`, `Mute Audio`, `Reload Page`, `Open Plugin Settings`, and masked `Status`.
+- **Dual-Target Installer & Uninstaller (`BetterAlerts-Setup.exe`):** Dark-mode Win32 UI supporting both **Streamlabs Desktop** and **OBS Studio**, smart initial mode selection, and clean per-app install/repair/uninstall.
+- **Remembered Post-Install Options:** Side-by-side checkboxes (`Open <App> after installing` and `Close installer after installing`, both enabled by default) persisted in `%APPDATA%\better-alerts\setup-state.json`.
+- **Per-App Settings & WebView2 Profiles:** Isolated configuration and Edge WebView2 user data under `%APPDATA%\better-alerts\streamlabs\` and `%APPDATA%\better-alerts\obs\`.
+- **Global Plugin Settings Window:** Foreground dark-mode settings dialog with hardware GPU flags (`--ignore-gpu-blocklist`), background throttling disablement, media autoplay without click, custom Chromium/WebView2 flags, `Reset to Defaults`, `Clear Cache`, `Check for Updates`, `Open Data Folder`, `Open GitHub`, and `Support Dev`.
+- **Matching Globe Source Icons:** Uses `fas fa-globe` inside Streamlabs Desktop's source list and native `OBS_ICON_TYPE_BROWSER` inside OBS Studio.
+- **Update-Resilient Streamlabs UI Patcher:** Automatically creates `resources\app.asar.bak` and self-heals `resources\app.asar` + `force-local-bundles` if a Streamlabs Desktop update overwrites bundled UI files.
+- **Documentation, Security & Reproducible Builds:** Added `SECURITY.md`, `CHANGELOG.md`, `Cargo.lock`-locked release builds (`--locked`), `BetterAlerts-Setup.exe.sha256` generation in `scripts/build-release.ps1`, and `.github/workflows/release.yml`.
