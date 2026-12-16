@@ -56,19 +56,19 @@ use windows::Win32::UI::Shell::{
     BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect, GetDlgItem, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
-    BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES,
-    LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
-    WM_SETICON, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    AllowSetForegroundWindow, CallWindowProcW, CreateIconFromResourceEx, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
+    GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    UnregisterClassW, ASFW_ANY, BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, IDYES, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
@@ -428,6 +428,7 @@ fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
 fn open_url(url: &str) {
     let w = to_wide(url);
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShellExecuteW(
             None,
             w!("open"),
@@ -453,6 +454,7 @@ fn launch_target_app(app: HostApp, app_dir: &Path) {
     let w_exe = to_wide(&exe_path.to_string_lossy());
     let w_dir = to_wide(&work_dir.to_string_lossy());
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShellExecuteW(
             None,
             w!("open"),
@@ -1871,6 +1873,10 @@ unsafe extern "system" fn setup_wnd_proc(
                             repaint_all(hwnd, state);
                             msg_box(hwnd, "Better Alerts Setup", &msg, MB_OK | MB_ICONINFORMATION);
                             if state.launch_after_install {
+                                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                                if state.close_after_install {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
                                 launch_target_app(state.mode, Path::new(state.active_path()));
                             }
                             if state.close_after_install {
