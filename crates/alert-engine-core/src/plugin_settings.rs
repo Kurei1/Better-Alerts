@@ -117,13 +117,30 @@ impl HostApp {
     }
 }
 
-/// Persisted installer preferences so `BetterAlerts-Setup.exe` remembers the last selected target.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted installer preferences so `BetterAlerts-Setup.exe` remembers the last selected target
+/// and post-install actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SetupStatePref {
     pub last_mode: Option<HostApp>,
     pub streamlabs_dir: Option<String>,
     pub obs_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub open_app_after_install: bool,
+    #[serde(default = "default_true")]
+    pub close_setup_after_install: bool,
+}
+
+impl Default for SetupStatePref {
+    fn default() -> Self {
+        Self {
+            last_mode: None,
+            streamlabs_dir: None,
+            obs_dir: None,
+            open_app_after_install: true,
+            close_setup_after_install: true,
+        }
+    }
 }
 
 /// Smart initial mode rule:
@@ -436,6 +453,9 @@ mod tests {
         assert_eq!(choose_initial_host_app(true, true, None), HostApp::Streamlabs);
         assert_eq!(choose_initial_host_app(true, true, Some(HostApp::Obs)), HostApp::Obs);
         assert_eq!(choose_initial_host_app(false, false, Some(HostApp::Obs)), HostApp::Streamlabs);
+        let default_pref = SetupStatePref::default();
+        assert!(default_pref.open_app_after_install);
+        assert!(default_pref.close_setup_after_install);
 
         assert_eq!(
             HostApp::detect_from_dll_path(Path::new(

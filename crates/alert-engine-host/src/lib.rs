@@ -21,8 +21,8 @@ use obs_ffi::{
     obs_leave_graphics, obs_log, obs_register_source_s, obs_source_get_settings,
     obs_source_update_properties, GsEffect, GsTexture, ObsData, ObsModule, ObsSource,
     ObsSourceInfo, GS_DYNAMIC, GS_RGBA, LIBOBS_API_VER, LOG_INFO, LOG_WARNING,
-    OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_SOURCE_CUSTOM_DRAW, OBS_SOURCE_SRGB,
-    OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_VIDEO,
+    OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_ICON_TYPE_BROWSER, OBS_SOURCE_CUSTOM_DRAW,
+    OBS_SOURCE_SRGB, OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_VIDEO,
 };
 use parking_lot::Mutex;
 use properties::{
@@ -114,8 +114,8 @@ unsafe impl Send for RenderState {}
 impl Default for RenderState {
     fn default() -> Self {
         Self {
-            width: 1280,
-            height: 720,
+            width: 1920,
+            height: 1080,
             backend_width: 0,
             backend_height: 0,
             alert_url: String::new(),
@@ -196,8 +196,8 @@ impl AlertSourceState {
     }
 
     fn apply_settings(&self, settings: *mut ObsData, is_initial: bool) {
-        let width = get_i64(settings, PROP_WIDTH, 1280).clamp(128, 3840) as u32;
-        let height = get_i64(settings, PROP_HEIGHT, 720).clamp(128, 2160) as u32;
+        let width = get_i64(settings, PROP_WIDTH, 1920).clamp(128, 3840) as u32;
+        let height = get_i64(settings, PROP_HEIGHT, 1080).clamp(128, 2160) as u32;
         let alert_url = get_str(settings, PROP_ALERT_URL).trim().to_string();
         let mute_audio = get_bool(settings, PROP_MUTE_AUDIO, false);
 
@@ -465,7 +465,7 @@ unsafe extern "C" fn source_destroy(data: *mut c_void) {
 
 unsafe extern "C" fn source_get_width(data: *mut c_void) -> u32 {
     if data.is_null() {
-        return 1280;
+        return 1920;
     }
     let state = &*(data as *mut AlertSourceState);
     state.render.lock().width
@@ -473,7 +473,7 @@ unsafe extern "C" fn source_get_width(data: *mut c_void) -> u32 {
 
 unsafe extern "C" fn source_get_height(data: *mut c_void) -> u32 {
     if data.is_null() {
-        return 720;
+        return 1080;
     }
     let state = &*(data as *mut AlertSourceState);
     state.render.lock().height
@@ -601,8 +601,9 @@ pub extern "C" fn obs_module_description() -> *const c_char {
 pub extern "C" fn obs_module_load() -> bool {
     alert_engine_core::set_logger(obs_log);
 
+    let host_app = detected_host_app();
     if let Some(dll_path) = current_module_dll_path() {
-        if HostApp::detect_from_dll_path(&dll_path) == HostApp::Streamlabs {
+        if host_app == HostApp::Streamlabs {
             std::thread::spawn(move || match ensure_streamlabs_ui_patched(&dll_path) {
                 Ok(PatchStatus::AlreadyPatched) => {
                     obs_log(LOG_INFO, "Streamlabs UI hooks verified (already patched).");
@@ -638,16 +639,24 @@ pub extern "C" fn obs_module_load() -> bool {
         update: Some(source_update),
         video_tick: Some(source_video_tick),
         video_render: Some(source_video_render),
-        icon_type: 0,
+        icon_type: if host_app == HostApp::Obs {
+            OBS_ICON_TYPE_BROWSER
+        } else {
+            0
+        },
         version: 0,
         ..Default::default()
     };
 
     unsafe {
-        // Streamlabs obs.dll (v31.1.3) has a different trailing layout in obs_source_info
-        // (icon_type at 296 vs 288 in upstream 31.1.2). Passing offset_of!(filter_video)
-        // guarantees all trailing callbacks/fields (including audio_mix) are zeroed safely.
-        obs_register_source_s(&info, offset_of!(ObsSourceInfo, filter_video));
+        if host_app == HostApp::Obs {
+            obs_register_source_s(&info, std::mem::size_of::<ObsSourceInfo>());
+        } else {
+            // Streamlabs obs.dll (v31.1.3) has a different trailing layout in obs_source_info
+            // (icon_type at 296 vs 288 in upstream 31.1.2). Passing offset_of!(filter_video)
+            // guarantees all trailing callbacks/fields (including audio_mix) are zeroed safely.
+            obs_register_source_s(&info, offset_of!(ObsSourceInfo, filter_video));
+        }
     }
     obs_log(LOG_INFO, "Registered Better Alerts source plugin (WebView2 GPU)");
     true

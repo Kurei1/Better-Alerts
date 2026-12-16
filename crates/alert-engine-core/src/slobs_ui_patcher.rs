@@ -23,7 +23,7 @@ const DISPLAY_DATA_ENTRY: &str = concat!(
     "shortDesc:\"Better GPU Alerts\",",
     "demoFilename:\"media.png\",",
     "supportList:[\"TikFinity\",\"StreamElements\",\"Streamlabs\",\"HTML5 / WebM\"],",
-    "icon:\"far fa-file-video\",group:\"media\"},"
+    "icon:\"fas fa-globe\",group:\"media\"},"
 );
 
 struct UiAnchor {
@@ -232,14 +232,27 @@ pub fn patch_renderer_bundle_js(js: &str) -> Result<Option<String>, String> {
                     }
                 }
                 "SourceDisplayData" => {
-                    let old_name = "native_alert_player:{name:\"Native Alert Player\"";
-                    let new_name = "native_alert_player:{name:\"Better Alerts\"";
-                    if work[body_start..body_end].contains(old_name) {
-                        let replaced = work[body_start..body_end]
-                            .replace(old_name, new_name)
-                            .replace("shortDesc:\"Native GPU Web Alerts\"", "shortDesc:\"Better GPU Alerts\"");
-                        work.replace_range(body_start..body_end, &replaced);
-                        true
+                    let slice = &work[body_start..body_end];
+                    if let Some(entry_rel) = slice.find("native_alert_player:{") {
+                        let entry_abs = body_start + entry_rel;
+                        let entry_end = find_closing_delim(
+                            &work,
+                            entry_abs + "native_alert_player:{".len(),
+                            '{',
+                            '}',
+                        )
+                        .unwrap_or(body_end);
+                        let orig_entry = &work[entry_abs..entry_end];
+                        let updated_entry = orig_entry
+                            .replace("name:\"Native Alert Player\"", "name:\"Better Alerts\"")
+                            .replace("shortDesc:\"Native GPU Web Alerts\"", "shortDesc:\"Better GPU Alerts\"")
+                            .replace("icon:\"far fa-file-video\"", "icon:\"fas fa-globe\"");
+                        if updated_entry != orig_entry {
+                            work.replace_range(entry_abs..entry_end, &updated_entry);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -621,15 +634,19 @@ mod tests {
 
         assert!(patched.contains(DISPLAY_DATA_ENTRY));
         assert!(patched.contains("\"Better Alerts\""));
+        assert!(patched.contains("\"fas fa-globe\""));
         assert!(patched.contains("\"native_alert_player\""));
         assert_eq!(patched.matches("native_alert_player:{").count(), 1);
 
-        // Upgrades legacy "Native Alert Player" labels to "Better Alerts".
-        let legacy = patched.replace("\"Better Alerts\"", "\"Native Alert Player\"");
+        // Upgrades legacy "Native Alert Player" labels & old file-video icon to "Better Alerts" + globe.
+        let legacy = patched
+            .replace("\"Better Alerts\"", "\"Native Alert Player\"")
+            .replace("icon:\"fas fa-globe\"", "icon:\"far fa-file-video\"");
         let upgraded = patch_renderer_bundle_js(&legacy)
             .expect("upgrade succeeds")
             .expect("legacy label upgraded");
         assert!(upgraded.contains("\"Better Alerts\""));
+        assert!(upgraded.contains("icon:\"fas fa-globe\""));
         assert!(!upgraded.contains("Native Alert Player"));
 
         // Idempotent on second pass.

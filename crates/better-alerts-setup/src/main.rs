@@ -92,6 +92,8 @@ const IDC_BTN_UNINSTALL: i32 = 202;
 const IDC_BTN_UPDATE: i32 = 203;
 const IDC_BTN_GITHUB: i32 = 204;
 const IDC_BTN_SUPPORT: i32 = 205;
+const IDC_CHK_LAUNCH_AFTER: i32 = 206;
+const IDC_CHK_CLOSE_AFTER: i32 = 207;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -148,6 +150,8 @@ struct SetupState {
     obs_path: String,
     slobs_installed: bool,
     obs_installed: bool,
+    launch_after_install: bool,
+    close_after_install: bool,
     rows: Vec<StatusRow>,
     footer_text: String,
     footer_tone: DotColor,
@@ -190,6 +194,8 @@ impl SetupState {
             obs_path,
             slobs_installed,
             obs_installed,
+            launch_after_install: pref.open_app_after_install,
+            close_after_install: pref.close_setup_after_install,
             rows: Vec::new(),
             footer_text: format!(
                 "Target: {}  •  GitHub: {GITHUB_REPO}",
@@ -227,6 +233,8 @@ impl SetupState {
             last_mode: Some(self.mode),
             streamlabs_dir: Some(self.slobs_path.clone()),
             obs_dir: Some(self.obs_path.clone()),
+            open_app_after_install: self.launch_after_install,
+            close_setup_after_install: self.close_after_install,
         };
         let _ = save_setup_state(&pref);
     }
@@ -277,8 +285,8 @@ impl SetupState {
         };
 
         let settings_path_short = match app {
-            HostApp::Streamlabs => r"%APPDATA%\better-alerts\streamlabs\settings.json",
-            HostApp::Obs => r"%APPDATA%\better-alerts\obs\settings.json",
+            HostApp::Streamlabs => r"better-alerts\streamlabs\settings.json",
+            HostApp::Obs => r"better-alerts\obs\settings.json",
         };
         let _ = settings_file_path_for(app);
 
@@ -423,6 +431,31 @@ fn open_url(url: &str) {
             PCWSTR(w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn launch_target_app(app: HostApp, app_dir: &Path) {
+    let (exe_path, work_dir) = match app {
+        HostApp::Streamlabs => (app_dir.join("Streamlabs OBS.exe"), app_dir.to_path_buf()),
+        HostApp::Obs => {
+            let bin_dir = app_dir.join("bin").join("64bit");
+            (bin_dir.join("obs64.exe"), bin_dir)
+        }
+    };
+    if !exe_path.is_file() {
+        return;
+    }
+    let w_exe = to_wide(&exe_path.to_string_lossy());
+    let w_dir = to_wide(&work_dir.to_string_lossy());
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(w_exe.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(w_dir.as_ptr()),
             SW_SHOWNORMAL,
         );
     }
@@ -959,7 +992,7 @@ fn run_setup_window() {
         }
 
         let w = 580;
-        let h = 524;
+        let h = 556;
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
         let x = ((sx - w) / 2).max(0);
@@ -1328,6 +1361,64 @@ unsafe fn draw_support_button(hdc: HDC, rect: RECT, pressed: bool, hovered: bool
     draw_text_rect(hdc, "Support Dev", text_rect, font, rgb(255, 241, 246), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+unsafe fn draw_checkbox_row(
+    hdc: HDC,
+    rect: RECT,
+    hovered: bool,
+    checked: bool,
+    label: &str,
+    font: HFONT,
+) {
+    let clear = CreateSolidBrush(COL_BG);
+    let _ = FillRect(hdc, &rect, clear);
+    let _ = DeleteObject(clear);
+
+    let box_rect = RECT {
+        left: rect.left + 2,
+        top: rect.top + 4,
+        right: rect.left + 20,
+        bottom: rect.top + 22,
+    };
+    let (box_fill, box_border, border_w) = if checked {
+        (
+            if hovered { rgb(168, 255, 229) } else { COL_MINT },
+            COL_MINT,
+            if hovered { 2 } else { 1 },
+        )
+    } else if hovered {
+        (rgb(20, 38, 50), COL_MINT, 2)
+    } else {
+        (COL_INPUT_BG, COL_INPUT_BORDER, 1)
+    };
+    draw_round_box_ex(hdc, box_rect, 5, box_fill, box_border, border_w);
+
+    if checked {
+        draw_text_rect(
+            hdc,
+            "✓",
+            box_rect,
+            font,
+            COL_MINT_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    let text_rect = RECT {
+        left: rect.left + 28,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    draw_text_rect(
+        hdc,
+        label,
+        text_rect,
+        font,
+        if hovered { COL_TEXT } else { COL_MUTED },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
 unsafe fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a mut SetupState> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SetupState;
     if ptr.is_null() { None } else { Some(&mut *ptr) }
@@ -1337,7 +1428,12 @@ unsafe fn repaint_all(hwnd: HWND, state: &mut SetupState) {
     let path = get_ctrl_text(hwnd, IDC_PATH_EDIT).trim().to_string();
     state.set_active_path(path);
     state.refresh_rows();
-    for cid in [IDC_MODE_SLOBS, IDC_MODE_OBS] {
+    for cid in [
+        IDC_MODE_SLOBS,
+        IDC_MODE_OBS,
+        IDC_CHK_LAUNCH_AFTER,
+        IDC_CHK_CLOSE_AFTER,
+    ] {
         if let Ok(ctrl) = GetDlgItem(hwnd, cid) {
             let _ = InvalidateRect(ctrl, None, false);
         }
@@ -1346,7 +1442,7 @@ unsafe fn repaint_all(hwnd: HWND, state: &mut SetupState) {
         left: 20,
         top: 118,
         right: 546,
-        bottom: 482,
+        bottom: 514,
     };
     let _ = InvalidateRect(hwnd, Some(&area), true);
 }
@@ -1502,6 +1598,32 @@ unsafe extern "system" fn setup_wnd_proc(
                 IDC_BTN_GITHUB,
                 state.font_bold,
             );
+            add_ctrl(
+                hwnd,
+                hinst,
+                w!("Button"),
+                "",
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                20,
+                446,
+                296,
+                26,
+                IDC_CHK_LAUNCH_AFTER,
+                state.font_body,
+            );
+            add_ctrl(
+                hwnd,
+                hinst,
+                w!("Button"),
+                "",
+                WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+                324,
+                446,
+                220,
+                26,
+                IDC_CHK_CLOSE_AFTER,
+                state.font_body,
+            );
 
             LRESULT(0)
         }
@@ -1639,7 +1761,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 draw_text_rect(
                     hdc,
                     &state.footer_text,
-                    RECT { left: 22, top: 446, right: 544, bottom: 474 },
+                    RECT { left: 22, top: 478, right: 544, bottom: 506 },
                     state.font_small,
                     state.footer_tone.colorref(),
                     DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
@@ -1686,6 +1808,22 @@ unsafe extern "system" fn setup_wnd_proc(
                 IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
                 IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
                 IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, hovered, state.font_bold),
+                IDC_CHK_LAUNCH_AFTER => draw_checkbox_row(
+                    dis.hDC,
+                    dis.rcItem,
+                    hovered,
+                    state.launch_after_install,
+                    &format!("Open {} after installing", state.mode.display_name()),
+                    state.font_body,
+                ),
+                IDC_CHK_CLOSE_AFTER => draw_checkbox_row(
+                    dis.hDC,
+                    dis.rcItem,
+                    hovered,
+                    state.close_after_install,
+                    "Close installer after installing",
+                    state.font_body,
+                ),
                 _ => {}
             }
             LRESULT(1)
@@ -1717,6 +1855,12 @@ unsafe extern "system" fn setup_wnd_proc(
                             state.footer_tone = DotColor::Mint;
                             repaint_all(hwnd, state);
                             msg_box(hwnd, "Better Alerts Setup", &msg, MB_OK | MB_ICONINFORMATION);
+                            if state.launch_after_install {
+                                launch_target_app(state.mode, Path::new(state.active_path()));
+                            }
+                            if state.close_after_install {
+                                let _ = DestroyWindow(hwnd);
+                            }
                         }
                         Err(err) => {
                             state.footer_text = err.clone();
@@ -1724,6 +1868,20 @@ unsafe extern "system" fn setup_wnd_proc(
                             repaint_all(hwnd, state);
                             msg_box(hwnd, "Better Alerts Setup - Error", &err, MB_OK | MB_ICONERROR);
                         }
+                    }
+                }
+                IDC_CHK_LAUNCH_AFTER => {
+                    state.launch_after_install = !state.launch_after_install;
+                    state.persist_pref();
+                    if let Ok(ctrl) = GetDlgItem(hwnd, IDC_CHK_LAUNCH_AFTER) {
+                        let _ = InvalidateRect(ctrl, None, false);
+                    }
+                }
+                IDC_CHK_CLOSE_AFTER => {
+                    state.close_after_install = !state.close_after_install;
+                    state.persist_pref();
+                    if let Ok(ctrl) = GetDlgItem(hwnd, IDC_CHK_CLOSE_AFTER) {
+                        let _ = InvalidateRect(ctrl, None, false);
                     }
                 }
                 IDC_BTN_UNINSTALL => {

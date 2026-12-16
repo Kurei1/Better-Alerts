@@ -23,8 +23,8 @@ pub unsafe extern "C" fn get_defaults(settings: *mut ObsData) {
         return;
     }
     obs_data_set_default_string(settings, PROP_ALERT_URL.as_ptr(), c"".as_ptr());
-    obs_data_set_default_int(settings, PROP_WIDTH.as_ptr(), 1280);
-    obs_data_set_default_int(settings, PROP_HEIGHT.as_ptr(), 720);
+    obs_data_set_default_int(settings, PROP_WIDTH.as_ptr(), 1920);
+    obs_data_set_default_int(settings, PROP_HEIGHT.as_ptr(), 1080);
     obs_data_set_default_bool(settings, PROP_MUTE_AUDIO.as_ptr(), false);
     obs_data_set_default_string(
         settings,

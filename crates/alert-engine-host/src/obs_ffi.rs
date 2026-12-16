@@ -15,6 +15,7 @@ pub const OBS_SOURCE_CUSTOM_DRAW: u32 = 1 << 3;
 pub const OBS_SOURCE_SRGB: u32 = 1 << 15;
 
 pub const OBS_ICON_TYPE_MEDIA: c_int = 6;
+pub const OBS_ICON_TYPE_BROWSER: c_int = 12;
 
 pub const OBS_EFFECT_PREMULTIPLIED_ALPHA: c_int = 7;
 
