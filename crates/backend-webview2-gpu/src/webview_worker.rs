@@ -99,9 +99,60 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
   var cfg = { mode: 'passthrough', listening: false, signatures: [] };
   var sigSet = new Set();
   var lastCaptureMs = 0;
+  var isSuppressed = false;
+  var allowWindowUntil = 0;
+  var excludeGraceUntil = 0;
+  var activeAllowedEls = new Set();
+  var activeExcludedEls = new Set();
 
   function refreshSigSet() {
     sigSet = new Set(Array.isArray(cfg.signatures) ? cfg.signatures : []);
+  }
+
+  function postAudioSuppress(suppressed) {
+    try {
+      var msgObj = { __ba_suppress_audio: Boolean(suppressed) };
+      if (window.top === window && window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(JSON.stringify(msgObj));
+      } else if (window.top) {
+        window.top.postMessage({ __ba_suppress_audio_fwd: Boolean(suppressed) }, '*');
+      }
+    } catch (_) {}
+  }
+
+  function setPageSuppressed(suppressed) {
+    var next = Boolean(suppressed);
+    try {
+      var root = document.documentElement;
+      if (root && root.style) {
+        if (next) {
+          root.style.setProperty('opacity', '0', 'important');
+          root.style.setProperty('visibility', 'hidden', 'important');
+        } else {
+          root.style.removeProperty('opacity');
+          root.style.removeProperty('visibility');
+        }
+      }
+    } catch (_) {}
+    if (isSuppressed !== next) {
+      isSuppressed = next;
+      postAudioSuppress(next);
+    }
+  }
+
+  function refreshSuppressionState() {
+    if (cfg.mode === 'passthrough' || cfg.listening) {
+      setPageSuppressed(false);
+      return;
+    }
+    var now = Date.now();
+    if (cfg.mode === 'allow_only') {
+      var hasActive = activeAllowedEls.size > 0 || now < allowWindowUntil;
+      setPageSuppressed(!hasActive);
+    } else if (cfg.mode === 'exclude') {
+      var blocked = activeExcludedEls.size > 0 || now < excludeGraceUntil;
+      setPageSuppressed(blocked);
+    }
   }
 
   function forwardToFrames(nextCfg) {
@@ -125,6 +176,12 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       signatures: Array.isArray(next.signatures) ? next.signatures : []
     };
     refreshSigSet();
+    if (cfg.mode === 'passthrough' || cfg.listening) {
+      activeAllowedEls.clear();
+      activeExcludedEls.clear();
+      excludeGraceUntil = 0;
+    }
+    refreshSuppressionState();
     forwardToFrames(cfg);
   };
 
@@ -133,6 +190,10 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     if (!d || typeof d !== 'object') return;
     if (d.__ba_set_filter) {
       window.__baSetFilter(d.__ba_set_filter);
+      return;
+    }
+    if (typeof d.__ba_suppress_audio_fwd === 'boolean' && window.top === window) {
+      postAudioSuppress(d.__ba_suppress_audio_fwd);
       return;
     }
     if (d.__ba_capture_fwd && window.top === window && window.chrome && window.chrome.webview) {
@@ -370,6 +431,9 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
   function emitCaptured(fp) {
     cfg.listening = false;
     lastCaptureMs = Date.now();
+    sigSet.add(fp.signature);
+    allowWindowUntil = Date.now() + 8000;
+    setPageSuppressed(false);
     try {
       if (window.top === window && window.chrome && window.chrome.webview) {
         window.chrome.webview.postMessage(JSON.stringify({
@@ -390,7 +454,12 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       return true;
     }
     if (cfg.mode === 'allow_only') {
-      return sigSet.has(fp.signature);
+      var ok = sigSet.has(fp.signature);
+      if (ok) {
+        allowWindowUntil = Date.now() + 8000;
+        refreshSuppressionState();
+      }
+      return ok;
     }
     if (cfg.mode === 'exclude') {
       return !sigSet.has(fp.signature);
@@ -501,19 +570,9 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     var origMediaPlay = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
       try {
-        var src = this.currentSrc || this.src || '';
-        var mm = src.match(MEDIA_RE);
-        if (mm && mm[1]) {
-          var fname = mm[1].toLowerCase();
-          var mediaSig = 'media=' + fname;
-          if (cfg.listening && (Date.now() - lastCaptureMs > 1500)) {
-            emitCaptured({ signature: mediaSig, label: fname });
-          } else if (cfg.mode === 'allow_only' && sigSet.has(mediaSig)) {
-            this.muted = false;
-          } else if (cfg.mode === 'exclude' && sigSet.has(mediaSig)) {
-            this.muted = true;
-            return Promise.resolve();
-          }
+        var blocked = handleDomMediaNode(this, true);
+        if (blocked) {
+          return Promise.resolve();
         }
       } catch (_) {}
       return origMediaPlay.apply(this, arguments);
@@ -542,6 +601,49 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
     };
   }
 
+  function watchMediaEnd(el, isExcluded) {
+    if (!el || el.__baEndWatched) return;
+    el.__baEndWatched = true;
+    el.addEventListener('ended', function () {
+      if (isExcluded) {
+        activeExcludedEls.delete(el);
+        excludeGraceUntil = Date.now() + 1200;
+      } else {
+        activeAllowedEls.delete(el);
+        allowWindowUntil = Date.now() + 1200;
+      }
+      setTimeout(refreshSuppressionState, 1250);
+    });
+  }
+
+  function isElementStillActive(el) {
+    if (!el || !document.contains(el)) return false;
+    var src = el.currentSrc || el.src || (el.getAttribute && el.getAttribute('src')) || '';
+    if (!src) return false;
+    if (el.ended) return false;
+    try {
+      var cs = window.getComputedStyle(el);
+      if (cs && cs.display === 'none') return false;
+    } catch (_) {}
+    return true;
+  }
+
+  setInterval(function () {
+    if (activeAllowedEls.size === 0 && activeExcludedEls.size === 0 && cfg.mode !== 'allow_only') {
+      if (isSuppressed && Date.now() >= excludeGraceUntil) {
+        refreshSuppressionState();
+      }
+      return;
+    }
+    activeAllowedEls.forEach(function (el) {
+      if (!isElementStillActive(el)) activeAllowedEls.delete(el);
+    });
+    activeExcludedEls.forEach(function (el) {
+      if (!isElementStillActive(el)) activeExcludedEls.delete(el);
+    });
+    refreshSuppressionState();
+  }, 350);
+
   // Universal DOM fallback for alerts playing <video>/<audio>/<img> animations directly.
   function handleDomMediaNode(el, fromPlayEvent) {
     try {
@@ -558,15 +660,42 @@ const ALERT_FILTER_INIT_SCRIPT: &str = r#"(function () {
       var mediaSig = 'media=' + fname;
       if (cfg.listening && (Date.now() - lastCaptureMs > 1500)) {
         emitCaptured({ signature: mediaSig, label: fname });
+        activeAllowedEls.add(el);
+        watchMediaEnd(el, false);
+        refreshSuppressionState();
         return false;
       }
-      if (cfg.mode === 'exclude' && sigSet.has(mediaSig)) {
+      if (cfg.mode === 'allow_only') {
+        if (sigSet.has(mediaSig)) {
+          activeAllowedEls.add(el);
+          if ('muted' in el) el.muted = false;
+          watchMediaEnd(el, false);
+          refreshSuppressionState();
+          return false;
+        }
         try {
           if ('muted' in el) el.muted = true;
           if ('pause' in el && fromPlayEvent) el.pause();
-          el.style.visibility = 'hidden';
         } catch (_) {}
+        refreshSuppressionState();
         return true;
+      }
+      if (cfg.mode === 'exclude') {
+        if (sigSet.has(mediaSig)) {
+          activeExcludedEls.add(el);
+          excludeGraceUntil = Date.now() + 8000;
+          watchMediaEnd(el, true);
+          try {
+            if ('muted' in el) el.muted = true;
+            if ('pause' in el && fromPlayEvent) el.pause();
+          } catch (_) {}
+          refreshSuppressionState();
+          return true;
+        } else {
+          activeExcludedEls.clear();
+          excludeGraceUntil = 0;
+          refreshSuppressionState();
+        }
       }
     } catch (_) {}
     return false;
@@ -741,6 +870,7 @@ struct StaState {
     _capture_session: Option<GraphicsCaptureSession>,
     pending_url: Option<String>,
     pending_muted: bool,
+    suppress_audio: bool,
     pending_filter_json: Option<String>,
     init_script_ready: bool,
     captured_queue: Arc<Mutex<VecDeque<String>>>,
@@ -776,13 +906,23 @@ impl StaState {
         self.surface.clear_transparent();
     }
 
-    fn apply_muted(&mut self, muted: bool) {
-        self.pending_muted = muted;
+    fn sync_effective_mute(&self) {
+        let effective = self.pending_muted || self.suppress_audio;
         if let Some(ref wv) = self.webview {
             if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
-                let _ = unsafe { wv8.SetIsMuted(muted) };
+                let _ = unsafe { wv8.SetIsMuted(effective) };
             }
         }
+    }
+
+    fn apply_muted(&mut self, muted: bool) {
+        self.pending_muted = muted;
+        self.sync_effective_mute();
+    }
+
+    fn apply_suppress_audio(&mut self, suppress: bool) {
+        self.suppress_audio = suppress;
+        self.sync_effective_mute();
     }
 
     fn apply_filter_json(&mut self, json: String) {
@@ -1015,6 +1155,7 @@ unsafe fn init_sta_components(
         _capture_session: Some(session),
         pending_url: None,
         pending_muted: false,
+        suppress_audio: false,
         pending_filter_json: None,
         init_script_ready: false,
         captured_queue,
@@ -1101,6 +1242,7 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                 }
 
                                 let cap_q = Arc::clone(&sta.captured_queue);
+                                let sta_msg_weak = Rc::downgrade(&sta_ref2);
                                 let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
                                     move |_sender,
                                           args: Option<ICoreWebView2WebMessageReceivedEventArgs>| {
@@ -1119,7 +1261,14 @@ unsafe fn start_webview2_async(sta_rc: &Rc<RefCell<StaState>>) -> Result<(), Str
                                                 if let Ok(val) =
                                                     serde_json::from_str::<serde_json::Value>(&msg)
                                                 {
-                                                    if val
+                                                    if let Some(sup) = val
+                                                        .get("__ba_suppress_audio")
+                                                        .and_then(|b| b.as_bool())
+                                                    {
+                                                        if let Some(sr) = sta_msg_weak.upgrade() {
+                                                            sr.borrow_mut().apply_suppress_audio(sup);
+                                                        }
+                                                    } else if val
                                                         .get("__ba_captured")
                                                         .and_then(|b| b.as_bool())
                                                         == Some(true)

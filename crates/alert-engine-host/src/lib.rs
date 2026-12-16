@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use alert_backend_abi::ALERT_OK;
 use alert_engine_core::alert_routing::{
-    dedup_rules, format_tags_summary, parse_rules_json, serialize_rules_json,
+    dedup_rules, format_listen_status, format_tags_summary, parse_rules_json, serialize_rules_json,
     shared_routing_registry, CapturedAlertRule, EffectiveFilterConfig,
 };
 use alert_engine_core::backend_loader::{backends_root_dir, LoadedBackend};
@@ -34,7 +34,7 @@ use parking_lot::Mutex;
 use properties::{
     get_bool, get_defaults, get_i64, get_properties, get_str, set_str, update_status_on_source,
     PROP_ALERT_URL, PROP_CAPTURED_RULES_JSON, PROP_CAPTURED_TAGS_DISPLAY, PROP_CONN_STATUS,
-    PROP_HEIGHT, PROP_MUTE_AUDIO, PROP_SPECIAL_LAYER, PROP_WIDTH,
+    PROP_HEIGHT, PROP_LISTEN_STATUS, PROP_MUTE_AUDIO, PROP_SPECIAL_LAYER, PROP_WIDTH,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
@@ -235,7 +235,12 @@ impl AlertSourceState {
             set_str(
                 settings,
                 PROP_CAPTURED_TAGS_DISPLAY,
-                &format_tags_summary(rules, listening),
+                &format_tags_summary(rules),
+            );
+            set_str(
+                settings,
+                PROP_LISTEN_STATUS,
+                &format_listen_status(listening, rules.len()),
             );
             self.source_ref.release_settings(settings);
             self.source_ref.update_properties();
@@ -255,7 +260,12 @@ impl AlertSourceState {
             set_str(
                 settings,
                 PROP_CAPTURED_TAGS_DISPLAY,
-                &format_tags_summary(&rules, listening),
+                &format_tags_summary(&rules),
+            );
+            set_str(
+                settings,
+                PROP_LISTEN_STATUS,
+                &format_listen_status(listening, rules.len()),
             );
             self.source_ref.release_settings(settings);
         }
@@ -426,7 +436,12 @@ impl AlertSourceState {
         set_str(
             settings,
             PROP_CAPTURED_TAGS_DISPLAY,
-            &format_tags_summary(&current_rules, current_listening),
+            &format_tags_summary(&current_rules),
+        );
+        set_str(
+            settings,
+            PROP_LISTEN_STATUS,
+            &format_listen_status(current_listening, current_rules.len()),
         );
 
         let size_changed = prev_w != width || prev_h != height;

@@ -17,6 +17,7 @@ pub const PROP_HEIGHT: &CStr = c"canvas_height";
 pub const PROP_MUTE_AUDIO: &CStr = c"mute_audio";
 pub const PROP_SPECIAL_LAYER: &CStr = c"special_alert_layer";
 pub const PROP_CAPTURED_TAGS_DISPLAY: &CStr = c"captured_alerts_display";
+pub const PROP_LISTEN_STATUS: &CStr = c"listen_status";
 pub const PROP_BTN_LISTEN: &CStr = c"btn_listen_alert";
 pub const PROP_BTN_MANAGE_TAGS: &CStr = c"btn_manage_tags";
 pub const PROP_CAPTURED_RULES_JSON: &CStr = c"captured_alert_rules_json";
@@ -36,7 +37,12 @@ pub unsafe extern "C" fn get_defaults(settings: *mut ObsData) {
     obs_data_set_default_string(
         settings,
         PROP_CAPTURED_TAGS_DISPLAY.as_ptr(),
-        c"None yet — click Listen then send an alert.".as_ptr(),
+        c"None captured yet".as_ptr(),
+    );
+    obs_data_set_default_string(
+        settings,
+        PROP_LISTEN_STATUS.as_ptr(),
+        c"Idle — click 'Listen for Alert' then send one alert.".as_ptr(),
     );
     obs_data_set_default_string(settings, PROP_CAPTURED_RULES_JSON.as_ptr(), c"[]".as_ptr());
     obs_data_set_default_string(
@@ -103,6 +109,17 @@ pub unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut ObsProperties
         obs_property_set_visible(tags_prop, is_special);
     }
 
+    let listen_status_prop = obs_properties_add_text(
+        props,
+        PROP_LISTEN_STATUS.as_ptr(),
+        c"".as_ptr(),
+        OBS_TEXT_INFO,
+    );
+    if !listen_status_prop.is_null() {
+        obs_property_set_enabled(listen_status_prop, false);
+        obs_property_set_visible(listen_status_prop, is_special);
+    }
+
     let listen_prop = obs_properties_add_button2(
         props,
         PROP_BTN_LISTEN.as_ptr(),
@@ -167,6 +184,7 @@ unsafe extern "C" fn on_special_layer_modified(
     let enabled = get_bool(settings, PROP_SPECIAL_LAYER, false);
     for name in [
         PROP_CAPTURED_TAGS_DISPLAY,
+        PROP_LISTEN_STATUS,
         PROP_BTN_LISTEN,
         PROP_BTN_MANAGE_TAGS,
     ] {

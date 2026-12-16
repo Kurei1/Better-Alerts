@@ -87,20 +87,24 @@ pub fn dedup_rules(rules: Vec<CapturedAlertRule>) -> Vec<CapturedAlertRule> {
     out
 }
 
-pub fn format_tags_summary(rules: &[CapturedAlertRule], listening: bool) -> String {
-    let prefix = if listening { "LISTENING — Send an alert now..." } else { "" };
+pub fn format_tags_summary(rules: &[CapturedAlertRule]) -> String {
     if rules.is_empty() {
-        return if listening {
-            prefix.to_string()
-        } else {
-            "None yet — click Listen then send an alert.".to_string()
-        };
+        return "None captured yet".to_string();
     }
-    let labels: Vec<&str> = rules.iter().map(|r| r.label.as_str()).collect();
+    rules
+        .iter()
+        .map(|r| format!("[{}]", r.label))
+        .collect::<Vec<String>>()
+        .join("  ")
+}
+
+pub fn format_listen_status(listening: bool, count: usize) -> String {
     if listening {
-        format!("{prefix} | {}", labels.join(" · "))
+        "LISTENING — Send an alert now...".to_string()
+    } else if count == 0 {
+        "Idle — click 'Listen for Alert' then send one alert.".to_string()
     } else {
-        labels.join(" · ")
+        format!("{count} alert tag(s) active — click 'Manage / Delete Tags (x)' to remove with ×.")
     }
 }
 
@@ -330,5 +334,12 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].label, "Alpha");
         assert_eq!(parsed[1].label, "b");
+        assert_eq!(format_tags_summary(&parsed), "[Alpha]  [b]");
+        assert_eq!(format_tags_summary(&[]), "None captured yet");
+        assert_eq!(
+            format_listen_status(true, 1),
+            "LISTENING — Send an alert now..."
+        );
+        assert!(format_listen_status(false, 2).contains("2 alert tag(s)"));
     }
 }
