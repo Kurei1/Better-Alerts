@@ -12,6 +12,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.2.2] - 2026-12-18
+
+### Added
+- **Streamlabs Right-Click → "Duplicate as Better Alert":** Right-clicking any `browser_source` or Streamlabs widget layer in Streamlabs Desktop shows **Duplicate as Better Alert**, creating `Better Alerts - <old layer name>` (`native_alert_player`) via worker IPC with its URL, dimensions, mute state, transform/crop/rotation, visibility, scale/blending settings, and scene placement preserved.
+- **Single-Instance Setup Guard:** Launching `BetterAlerts-Setup.exe` while an instance is already open restores and focuses the existing installer window instead of opening a duplicate.
+
+### Changed
+- **Automatic Installer Update Check & One-Click Open/Close:** `BetterAlerts-Setup.exe` checks GitHub Releases automatically on launch, switches the button to `Update (v...)` when a newer release exists, and opens the release page then closes the old installer when clicked.
+
+---
+
 ## [0.2.1] - 2026-12-18
 
 ### Fixed

@@ -18,7 +18,8 @@ use alert_engine_core::slobs_ui_patcher::{
 };
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, MAX_PATH, RECT, WPARAM,
+    CloseHandle, COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+    MAX_PATH, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -44,7 +45,7 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
@@ -57,18 +58,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallWindowProcW, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
-    GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    UnregisterClassW, ASFW_ANY, BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDYES, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowW,
+    GetClientRect, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, ASFW_ANY,
+    BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA,
+    GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, LR_DEFAULTCOLOR,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WM_SETICON, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
@@ -153,6 +155,7 @@ struct SetupState {
     launch_after_install: bool,
     close_after_install: bool,
     member_registered: bool,
+    update_available: Option<(String, String)>,
     rows: Vec<StatusRow>,
     footer_text: String,
     footer_tone: DotColor,
@@ -198,6 +201,7 @@ impl SetupState {
             launch_after_install: pref.open_app_after_install,
             close_after_install: pref.close_setup_after_install,
             member_registered: pref.member_registered,
+            update_available: None,
             rows: Vec::new(),
             footer_text: format!(
                 "Target: {}  •  GitHub: {GITHUB_REPO}",
@@ -382,13 +386,55 @@ fn make_font(height_px: i32, weight: i32) -> HFONT {
     }
 }
 
+fn spawn_update_check(hwnd: HWND, silent_if_current: bool) {
+    let hwnd_raw = hwnd.0 as usize;
+    let wp = if silent_if_current { 1usize } else { 0usize };
+    std::thread::spawn(move || {
+        let res = check_for_updates();
+        let boxed = Box::into_raw(Box::new(res));
+        if unsafe {
+            PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_UPDATE_RESULT,
+                WPARAM(wp),
+                LPARAM(boxed as isize),
+            )
+        }
+        .is_err()
+        {
+            unsafe { drop(Box::from_raw(boxed)) };
+        }
+    });
+}
+
 fn main() {
     unsafe {
+        let mutex_res = CreateMutexW(None, false, w!("Local\\BetterAlertsSetupSingleInstance"));
+        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            if let Ok(existing) = FindWindowW(w!("BetterAlertsSetupDarkWindow"), PCWSTR::null()) {
+                if !existing.0.is_null() {
+                    if IsIconic(existing).as_bool() {
+                        let _ = ShowWindow(existing, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(existing, SW_SHOW);
+                    }
+                    let _ = SetForegroundWindow(existing);
+                }
+            }
+            if let Ok(handle) = mutex_res {
+                let _ = CloseHandle(handle);
+            }
+            return;
+        }
+
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    run_setup_window();
-    unsafe {
+        run_setup_window();
         CoUninitialize();
+
+        if let Ok(handle) = mutex_res {
+            let _ = CloseHandle(handle);
+        }
     }
 }
 
@@ -1065,6 +1111,7 @@ fn run_setup_window() {
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        spawn_update_check(hwnd, true);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1822,7 +1869,31 @@ unsafe extern "system" fn setup_wnd_proc(
                 IDC_BTN_BROWSE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "Browse...", state.font_bold, COL_CARD),
                 IDC_BTN_INSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Primary, "Install / Repair", state.font_bold, COL_BG),
                 IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
-                IDC_BTN_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "Check for Updates", state.font_bold, COL_BG),
+                IDC_BTN_UPDATE => {
+                    if let Some((ref ver, _)) = state.update_available {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            BtnTone::Primary,
+                            &format!("Update (v{ver})"),
+                            state.font_bold,
+                            COL_BG,
+                        );
+                    } else {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            BtnTone::Secondary,
+                            "Check for Updates",
+                            state.font_bold,
+                            COL_BG,
+                        );
+                    }
+                }
                 IDC_BTN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Secondary, "GitHub", state.font_bold, COL_BG),
                 IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, hovered, state.font_bold),
                 IDC_CHK_LAUNCH_AFTER => draw_checkbox_row(
@@ -1942,24 +2013,16 @@ unsafe extern "system" fn setup_wnd_proc(
                     }
                 }
                 IDC_BTN_UPDATE => {
-                    state.footer_text = "Checking GitHub Releases for updates...".into();
-                    state.footer_tone = DotColor::Muted;
-                    repaint_all(hwnd, state);
-                    let hwnd_raw = hwnd.0 as usize;
-                    std::thread::spawn(move || {
-                        let res = check_for_updates();
-                        let boxed = Box::into_raw(Box::new(res));
-                        if PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_UPDATE_RESULT,
-                            WPARAM(0),
-                            LPARAM(boxed as isize),
-                        )
-                        .is_err()
-                        {
-                            drop(Box::from_raw(boxed));
-                        }
-                    });
+                    if let Some((_, ref url)) = state.update_available {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        open_url(url);
+                        let _ = DestroyWindow(hwnd);
+                    } else {
+                        state.footer_text = "Checking GitHub Releases for updates...".into();
+                        state.footer_tone = DotColor::Muted;
+                        repaint_all(hwnd, state);
+                        spawn_update_check(hwnd, false);
+                    }
                 }
                 IDC_BTN_GITHUB => open_url(GITHUB_REPO_URL),
                 IDC_BTN_SUPPORT => open_url(SUPPORT_DEV_URL),
@@ -1969,6 +2032,7 @@ unsafe extern "system" fn setup_wnd_proc(
         }
         WM_APP_UPDATE_RESULT => {
             if lparam.0 != 0 {
+                let is_auto = wparam.0 != 0;
                 let res = Box::from_raw(lparam.0 as *mut UpdateCheckResult);
                 if let Some(state) = state_from_hwnd(hwnd) {
                     match *res {
@@ -1976,37 +2040,50 @@ unsafe extern "system" fn setup_wnd_proc(
                             current_version,
                             latest_version,
                         } => {
-                            state.footer_text = format!(
-                                "Up to date (v{current_version}, latest v{latest_version})."
-                            );
-                            state.footer_tone = DotColor::Mint;
-                            repaint_all(hwnd, state);
+                            if !is_auto {
+                                state.footer_text = format!(
+                                    "Up to date (v{current_version}, latest v{latest_version})."
+                                );
+                                state.footer_tone = DotColor::Mint;
+                                repaint_all(hwnd, state);
+                            }
                         }
                         UpdateCheckResult::UpdateAvailable {
                             current_version,
                             latest_version,
                             url,
                         } => {
-                            state.footer_text =
-                                format!("Update available: v{current_version} -> v{latest_version}");
+                            state.update_available = Some((latest_version.clone(), url.clone()));
+                            state.footer_text = format!(
+                                "Update available: v{current_version} -> v{latest_version} — click 'Update' to download."
+                            );
                             state.footer_tone = DotColor::Amber;
                             repaint_all(hwnd, state);
-                            let choice = msg_box(
-                                hwnd,
-                                "Better Alerts - Update Available",
-                                &format!(
-                                    "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
-                                ),
-                                MB_YESNO | MB_ICONINFORMATION,
-                            );
-                            if choice == IDYES {
-                                open_url(&url);
+                            if let Ok(btn) = GetDlgItem(hwnd, IDC_BTN_UPDATE) {
+                                let _ = InvalidateRect(btn, None, false);
+                            }
+                            if !is_auto {
+                                let choice = msg_box(
+                                    hwnd,
+                                    "Better Alerts - Update Available",
+                                    &format!(
+                                        "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
+                                    ),
+                                    MB_YESNO | MB_ICONINFORMATION,
+                                );
+                                if choice == IDYES {
+                                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                                    open_url(&url);
+                                    let _ = DestroyWindow(hwnd);
+                                }
                             }
                         }
                         UpdateCheckResult::Error(e) => {
-                            state.footer_text = format!("Update check failed: {e}");
-                            state.footer_tone = DotColor::Rose;
-                            repaint_all(hwnd, state);
+                            if !is_auto {
+                                state.footer_text = format!("Update check failed: {e}");
+                                state.footer_tone = DotColor::Rose;
+                                repaint_all(hwnd, state);
+                            }
                         }
                     }
                 }

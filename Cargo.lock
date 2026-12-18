@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "alert-backend-abi"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "alert-engine-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alert-backend-abi",
  "hex",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "alert-engine-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alert-backend-abi",
  "alert-engine-core",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "alert-harness"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alert-backend-abi",
  "alert-engine-core",
@@ -53,7 +53,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "backend-webview2-gpu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alert-backend-abi",
  "hex",
@@ -78,7 +78,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "better-alerts-setup"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alert-engine-core",
  "windows",

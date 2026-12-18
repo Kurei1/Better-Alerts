@@ -72,6 +72,54 @@ const UI_ANCHORS: &[UiAnchor] = &[
     },
 ];
 
+const EDIT_MENU_PREFIX: &str = "appendEditMenuItems(){";
+const DUPLICATE_MENU_LEGACY_START: &str = "if(this.source&&\"browser_source\"===this.source.type){this.append({label:\"Duplicate as Better Alert\"";
+const DUPLICATE_MENU_LEGACY_V2: &str = "/*ba_dup_v2*/";
+const DUPLICATE_MENU_MARKER: &str = "/*ba_dup_v3*/";
+const DUPLICATE_MENU_INJECTION: &str = concat!(
+    "/*ba_dup_v3*/",
+    "if(this.source&&\"browser_source\"===this.source.type){",
+    "this.append({label:\"Duplicate as Better Alert\",click:async()=>{try{",
+    "const src=this.source,sc=this.scene||(this.scenesService&&this.scenesService.views&&this.scenesService.views.activeScene),ecs=this.editorCommandsService;",
+    "if(!src||!sc||!ecs||!ecs.actions)return;",
+    "const pmap={};",
+    "try{const fdata=src.getPropertiesFormData?await src.getPropertiesFormData():[];if(Array.isArray(fdata)){for(const item of fdata){if(item&&item.name)pmap[item.name]=item.value;}}}catch(_){}",
+    "try{const rawS=src.getSettings?await src.getSettings():null;if(rawS&&typeof rawS===\"object\"){for(const k of Object.keys(rawS)){if(void 0===pmap[k])pmap[k]=rawS[k];}}}catch(_){}",
+    "let url=typeof pmap.url===\"string\"?pmap.url.trim():\"\";",
+    "if(!url&&pmap.is_local_file&&typeof pmap.local_file===\"string\"&&pmap.local_file){",
+    "url=\"file:///\"+pmap.local_file.replace(/\\\\/g,\"/\").replace(/^\\/+/,\"\");",
+    "}",
+    "const w=Math.max(128,Math.min(3840,Math.round(Number(pmap.width)||Number(src.width)||1920)));",
+    "const h=Math.max(128,Math.min(2160,Math.round(Number(pmap.height)||Number(src.height)||1080)));",
+    "const newName=\"Better Alerts - \"+(src.name||\"Browser\");",
+    "const selSvc=this.selectionService&&this.selectionService.views&&this.selectionService.views.globalSelection;",
+    "const lastSel=this.options&&this.options.showSceneItemMenu&&selSvc&&selSvc.getLastSelected?selSvc.getLastSelected():null;",
+    "const orig=(lastSel&&lastSel.sourceId===src.sourceId)?lastSel:(sc.getItems?sc.getItems().find((it=>it.sourceId===src.sourceId)):null);",
+    "const disp=(orig&&orig.display)||(this.options&&this.options.display)||\"horizontal\";",
+    "const nativeSettings={alert_endpoint_url:url,canvas_width:w,canvas_height:h,mute_audio:Boolean(src.muted)};",
+    "const created=await ecs.actions.return.executeCommand(\"CreateNewItemCommand\",sc.id,newName,\"native_alert_player\",nativeSettings,{sourceAddOptions:{},display:disp});",
+    "const newId=created&&(created.sceneItemId||created.id);",
+    "if(!newId)return;",
+    "for(let t=0;t<25&&!(sc.getItem&&sc.getItem(newId));t++){await new Promise((r=>setTimeout(r,20)));}",
+    "const newSel=sc.getSelection?sc.getSelection([newId]):null;",
+    "if(orig&&newSel){",
+    "const tr=orig.transform||{};",
+    "if(tr.rotation)try{await ecs.actions.return.executeCommand(\"RotateItemsCommand\",newSel,tr.rotation);}catch(_){}",
+    "if(tr.scale&&(1!==tr.scale.x||1!==tr.scale.y))try{await ecs.actions.return.executeCommand(\"ResizeItemsCommand\",newSel,{x:tr.scale.x,y:tr.scale.y},{x:0,y:0},disp);}catch(_){}",
+    "const crop=tr.crop||{top:0,right:0,bottom:0,left:0};",
+    "const pos=tr.position||{x:0,y:0};",
+    "try{await ecs.actions.return.executeCommand(\"CropItemsCommand\",newSel,{top:crop.top||0,right:crop.right||0,bottom:crop.bottom||0,left:crop.left||0},{x:pos.x||0,y:pos.y||0},disp);}catch(_){}",
+    "if(orig.visible===!1)try{await ecs.actions.return.executeCommand(\"HideItemsCommand\",newSel,!0);}catch(_){}",
+    "if(void 0!==orig.scaleFilter&&0!==orig.scaleFilter)try{await ecs.actions.return.executeCommand(\"SetScaleFilterCommand\",newSel,orig.scaleFilter);}catch(_){}",
+    "if(void 0!==orig.blendingMode&&0!==orig.blendingMode)try{await ecs.actions.return.executeCommand(\"SetBlendingModeCommand\",newSel,orig.blendingMode);}catch(_){}",
+    "if(void 0!==orig.blendingMethod&&0!==orig.blendingMethod)try{await ecs.actions.return.executeCommand(\"SetBlendingMethodCommand\",newSel,orig.blendingMethod);}catch(_){}",
+    "if(orig.id)try{await ecs.actions.return.executeCommand(\"ReorderNodesCommand\",newSel,orig.id,\"before\");}catch(_){}",
+    "}",
+    "if(this.selectionService&&this.selectionService.actions&&this.selectionService.actions.select)try{this.selectionService.actions.select([newId]);}catch(_){}",
+    "}catch(e){console.error(\"Better Alerts duplicate failed\",e)}",
+    "}});}"
+);
+
 /// Walks upward from `dll_path` to find a Streamlabs Desktop root containing `resources/app.asar`.
 pub fn find_streamlabs_root(dll_path: &Path) -> Option<PathBuf> {
     for ancestor in dll_path.ancestors() {
@@ -267,6 +315,31 @@ pub fn patch_renderer_bundle_js(js: &str) -> Result<Option<String>, String> {
 
         work.insert_str(body_start, anchor.insertion);
         any_changed = true;
+    }
+
+    let mut edit_matches = work.match_indices(EDIT_MENU_PREFIX);
+    if let (Some((pos, _)), None) = (edit_matches.next(), edit_matches.next()) {
+        let body_start = pos + EDIT_MENU_PREFIX.len();
+        let body_end = find_closing_delim(&work, body_start, '{', '}')
+            .unwrap_or_else(|| work.len().min(body_start + 16384));
+        if !work[body_start..body_end].contains(DUPLICATE_MENU_MARKER) {
+            let body_slice = &work[body_start..body_end];
+            if body_slice.starts_with(DUPLICATE_MENU_LEGACY_V2)
+                || body_slice.starts_with(DUPLICATE_MENU_LEGACY_START)
+            {
+                if let Some(open_rel) = body_slice.find('{') {
+                    if let Some(close_abs) =
+                        find_closing_delim(&work, body_start + open_rel + 1, '{', '}')
+                    {
+                        work.replace_range(body_start..=close_abs, DUPLICATE_MENU_INJECTION);
+                        any_changed = true;
+                    }
+                }
+            } else {
+                work.insert_str(body_start, DUPLICATE_MENU_INJECTION);
+                any_changed = true;
+            }
+        }
     }
 
     if any_changed {
@@ -652,6 +725,54 @@ mod tests {
         // Idempotent on second pass.
         let second = patch_renderer_bundle_js(&patched).expect("second pass ok");
         assert!(second.is_none());
+    }
+
+    #[test]
+    fn patches_edit_menu_duplicate_option_idempotently() {
+        let with_menu = format!(
+            "{}class EditMenu{{appendEditMenuItems(){{this.append({{label:\"Copy\"}});}}}}",
+            sample_renderer_js("")
+        );
+        let patched = patch_renderer_bundle_js(&with_menu)
+            .expect("patch succeeds")
+            .expect("changes applied");
+        assert!(patched.contains(DUPLICATE_MENU_MARKER));
+        assert!(patched.contains("CreateNewItemCommand"));
+        assert!(patched.contains("getPropertiesFormData"));
+        assert!(patched.contains("Better Alerts - "));
+        assert_eq!(patched.matches(DUPLICATE_MENU_MARKER).count(), 1);
+
+        let second = patch_renderer_bundle_js(&patched).expect("second pass ok");
+        assert!(second.is_none());
+
+        // Upgrades legacy v1 and v2 injections cleanly to v3.
+        for legacy in [
+            format!(
+                "{}class EditMenu{{appendEditMenuItems(){{{}this.append({{label:\"Copy\"}});}}}}",
+                sample_renderer_js(""),
+                concat!(
+                    "if(this.source&&\"browser_source\"===this.source.type){",
+                    "this.append({label:\"Duplicate as Better Alert\",click:()=>{const x=1;}});" ,
+                    "}"
+                )
+            ),
+            format!(
+                "{}class EditMenu{{appendEditMenuItems(){{{}this.append({{label:\"Copy\"}});}}}}",
+                sample_renderer_js(""),
+                concat!(
+                    "/*ba_dup_v2*/if(this.source&&\"browser_source\"===this.source.type){",
+                    "this.append({label:\"Duplicate as Better Alert\",click:()=>{const x=2;}});" ,
+                    "}"
+                )
+            ),
+        ] {
+            let upgraded = patch_renderer_bundle_js(&legacy)
+                .expect("upgrade succeeds")
+                .expect("legacy replaced with v3");
+            assert!(upgraded.contains(DUPLICATE_MENU_MARKER));
+            assert!(upgraded.contains("getPropertiesFormData"));
+            assert_eq!(upgraded.matches("Duplicate as Better Alert").count(), 1);
+        }
     }
 
     #[test]
