@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use alert_engine_core::backend_loader::backends_root_dir;
 use alert_engine_core::plugin_settings::{
     app_root_dir, backend_dir_path_for, check_for_updates, choose_initial_host_app,
-    load_global_settings_for, load_setup_state, register_install_member, save_global_settings_for,
-    save_setup_state, settings_file_path_for, HostApp, SetupStatePref, UpdateCheckResult,
-    GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
+    cleanup_old_temp_installers, download_and_verify_update_installer, load_global_settings_for,
+    load_setup_state, register_install_member, save_global_settings_for, save_setup_state,
+    settings_file_path_for, HostApp, SetupStatePref, UpdateCheckResult, GITHUB_REPO,
+    GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use alert_engine_core::slobs_ui_patcher::{
     ensure_streamlabs_ui_patched, restore_streamlabs_ui, PatchStatus,
@@ -76,6 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 static ORIG_BTN_PROC: AtomicUsize = AtomicUsize::new(0);
+static SETUP_MUTEX: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "embed-payload")]
 const HOST_DLL_BYTES: &[u8] = include_bytes!("../../../target/release/alert_engine_host.dll");
@@ -84,6 +86,7 @@ const WV2_DLL_BYTES: &[u8] = include_bytes!("../../../target/release/backend_web
 
 const WEBVIEW2_RUNTIME_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 30;
+const WM_APP_DOWNLOAD_RESULT: u32 = WM_APP + 31;
 
 const IDC_PATH_EDIT: i32 = 101;
 const IDC_BTN_BROWSE: i32 = 102;
@@ -155,7 +158,8 @@ struct SetupState {
     launch_after_install: bool,
     close_after_install: bool,
     member_registered: bool,
-    update_available: Option<(String, String)>,
+    update_available: Option<(String, String, Option<String>, Option<String>)>,
+    downloading_update: bool,
     rows: Vec<StatusRow>,
     footer_text: String,
     footer_tone: DotColor,
@@ -202,6 +206,7 @@ impl SetupState {
             close_after_install: pref.close_setup_after_install,
             member_registered: pref.member_registered,
             update_available: None,
+            downloading_update: false,
             rows: Vec::new(),
             footer_text: format!(
                 "Target: {}  •  GitHub: {GITHUB_REPO}",
@@ -386,6 +391,75 @@ fn make_font(height_px: i32, weight: i32) -> HFONT {
     }
 }
 
+fn release_single_instance_mutex() {
+    let raw = SETUP_MUTEX.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = CloseHandle(windows::Win32::Foundation::HANDLE(raw as *mut _));
+        }
+    }
+}
+
+fn launch_downloaded_installer(exe_path: &Path) {
+    release_single_instance_mutex();
+    let exe_w = to_wide(&exe_path.to_string_lossy());
+    let args_w = w!("--from-updater");
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(exe_w.as_ptr()),
+            args_w,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn start_setup_update_download(
+    hwnd: HWND,
+    state: &mut SetupState,
+    ver: String,
+    html_url: String,
+    installer_url: Option<String>,
+    sha256_url: Option<String>,
+) {
+    if state.downloading_update {
+        return;
+    }
+    let (Some(inst_u), Some(sha_u)) = (installer_url, sha256_url) else {
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        open_url(&html_url);
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    };
+    state.downloading_update = true;
+    state.footer_text = format!("Downloading & verifying Better Alerts v{ver}...");
+    state.footer_tone = DotColor::Amber;
+    unsafe { repaint_all(hwnd, state); }
+    if let Ok(btn) = unsafe { GetDlgItem(hwnd, IDC_BTN_UPDATE) } {
+        let _ = unsafe { InvalidateRect(btn, None, false) };
+    }
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let res = download_and_verify_update_installer(&ver, &inst_u, &sha_u);
+        let boxed = Box::into_raw(Box::new(res));
+        if unsafe {
+            PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_DOWNLOAD_RESULT,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            )
+        }
+        .is_err()
+        {
+            unsafe { drop(Box::from_raw(boxed)) };
+        }
+    });
+}
+
 fn spawn_update_check(hwnd: HWND, silent_if_current: bool) {
     let hwnd_raw = hwnd.0 as usize;
     let wp = if silent_if_current { 1usize } else { 0usize };
@@ -408,10 +482,28 @@ fn spawn_update_check(hwnd: HWND, silent_if_current: bool) {
 }
 
 fn main() {
+    let from_updater = std::env::args().any(|a| a == "--from-updater");
     unsafe {
-        let mutex_res = CreateMutexW(None, false, w!("Local\\BetterAlertsSetupSingleInstance"));
-        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
-        if already_exists {
+        let mut handle_opt = None;
+        let max_attempts = if from_updater { 12 } else { 1 };
+        for attempt in 0..max_attempts {
+            let mutex_res = CreateMutexW(None, false, w!("Local\\BetterAlertsSetupSingleInstance"));
+            let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if !already_exists {
+                if let Ok(h) = mutex_res {
+                    handle_opt = Some(h);
+                }
+                break;
+            }
+            if let Ok(h) = mutex_res {
+                let _ = CloseHandle(h);
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+
+        let Some(handle) = handle_opt else {
             if let Ok(existing) = FindWindowW(w!("BetterAlertsSetupDarkWindow"), PCWSTR::null()) {
                 if !existing.0.is_null() {
                     if IsIconic(existing).as_bool() {
@@ -422,19 +514,17 @@ fn main() {
                     let _ = SetForegroundWindow(existing);
                 }
             }
-            if let Ok(handle) = mutex_res {
-                let _ = CloseHandle(handle);
-            }
             return;
-        }
+        };
+
+        SETUP_MUTEX.store(handle.0 as usize, Ordering::Release);
+        cleanup_old_temp_installers();
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         run_setup_window();
         CoUninitialize();
 
-        if let Ok(handle) = mutex_res {
-            let _ = CloseHandle(handle);
-        }
+        release_single_instance_mutex();
     }
 }
 
@@ -1870,7 +1960,18 @@ unsafe extern "system" fn setup_wnd_proc(
                 IDC_BTN_INSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Primary, "Install / Repair", state.font_bold, COL_BG),
                 IDC_BTN_UNINSTALL => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, BtnTone::Danger, "Uninstall", state.font_bold, COL_BG),
                 IDC_BTN_UPDATE => {
-                    if let Some((ref ver, _)) = state.update_available {
+                    if state.downloading_update {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            BtnTone::Secondary,
+                            "Downloading...",
+                            state.font_bold,
+                            COL_BG,
+                        );
+                    } else if let Some((ref ver, _, _, _)) = state.update_available {
                         draw_pill_button(
                             dis.hDC,
                             dis.rcItem,
@@ -2013,11 +2114,9 @@ unsafe extern "system" fn setup_wnd_proc(
                     }
                 }
                 IDC_BTN_UPDATE => {
-                    if let Some((_, ref url)) = state.update_available {
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        open_url(url);
-                        let _ = DestroyWindow(hwnd);
-                    } else {
+                    if let Some((ver, html_url, inst_u, sha_u)) = state.update_available.clone() {
+                        start_setup_update_download(hwnd, state, ver, html_url, inst_u, sha_u);
+                    } else if !state.downloading_update {
                         state.footer_text = "Checking GitHub Releases for updates...".into();
                         state.footer_tone = DotColor::Muted;
                         repaint_all(hwnd, state);
@@ -2052,10 +2151,17 @@ unsafe extern "system" fn setup_wnd_proc(
                             current_version,
                             latest_version,
                             url,
+                            installer_url,
+                            sha256_url,
                         } => {
-                            state.update_available = Some((latest_version.clone(), url.clone()));
+                            state.update_available = Some((
+                                latest_version.clone(),
+                                url.clone(),
+                                installer_url.clone(),
+                                sha256_url.clone(),
+                            ));
                             state.footer_text = format!(
-                                "Update available: v{current_version} -> v{latest_version} — click 'Update' to download."
+                                "Update available: v{current_version} -> v{latest_version} — click 'Update' to install."
                             );
                             state.footer_tone = DotColor::Amber;
                             repaint_all(hwnd, state);
@@ -2063,18 +2169,31 @@ unsafe extern "system" fn setup_wnd_proc(
                                 let _ = InvalidateRect(btn, None, false);
                             }
                             if !is_auto {
+                                let can_auto = installer_url.is_some() && sha256_url.is_some();
+                                let body = if can_auto {
+                                    format!(
+                                        "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nDownload, verify SHA-256, and install now?"
+                                    )
+                                } else {
+                                    format!(
+                                        "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
+                                    )
+                                };
                                 let choice = msg_box(
                                     hwnd,
                                     "Better Alerts - Update Available",
-                                    &format!(
-                                        "A newer version of {PLUGIN_NAME} is available!\n\nCurrent: v{current_version}\nLatest: v{latest_version}\n\nOpen GitHub Releases now?"
-                                    ),
+                                    &body,
                                     MB_YESNO | MB_ICONINFORMATION,
                                 );
                                 if choice == IDYES {
-                                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                                    open_url(&url);
-                                    let _ = DestroyWindow(hwnd);
+                                    start_setup_update_download(
+                                        hwnd,
+                                        state,
+                                        latest_version,
+                                        url,
+                                        installer_url,
+                                        sha256_url,
+                                    );
                                 }
                             }
                         }
@@ -2083,6 +2202,48 @@ unsafe extern "system" fn setup_wnd_proc(
                                 state.footer_text = format!("Update check failed: {e}");
                                 state.footer_tone = DotColor::Rose;
                                 repaint_all(hwnd, state);
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOAD_RESULT => {
+            if lparam.0 != 0 {
+                let res = Box::from_raw(lparam.0 as *mut Result<PathBuf, String>);
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.downloading_update = false;
+                    if let Ok(btn) = GetDlgItem(hwnd, IDC_BTN_UPDATE) {
+                        let _ = InvalidateRect(btn, None, false);
+                    }
+                    match *res {
+                        Ok(exe_path) => {
+                            state.footer_text =
+                                "SHA-256 verified — launching new Better Alerts installer...".into();
+                            state.footer_tone = DotColor::Mint;
+                            repaint_all(hwnd, state);
+                            launch_downloaded_installer(&exe_path);
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(e) => {
+                            state.footer_text = format!("Update download failed: {e}");
+                            state.footer_tone = DotColor::Rose;
+                            repaint_all(hwnd, state);
+                            if let Some((_, ref html_url, _, _)) = state.update_available {
+                                let choice = msg_box(
+                                    hwnd,
+                                    "Better Alerts - Update Error",
+                                    &format!(
+                                        "Automatic update verification failed:\n{e}\n\nOpen GitHub Releases in your browser instead?"
+                                    ),
+                                    MB_YESNO | MB_ICONERROR,
+                                );
+                                if choice == IDYES {
+                                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                                    open_url(html_url);
+                                    let _ = DestroyWindow(hwnd);
+                                }
                             }
                         }
                     }

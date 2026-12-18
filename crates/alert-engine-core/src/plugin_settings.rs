@@ -81,6 +81,8 @@ pub enum UpdateCheckResult {
         current_version: String,
         latest_version: String,
         url: String,
+        installer_url: Option<String>,
+        sha256_url: Option<String>,
     },
     Error(String),
 }
@@ -376,10 +378,223 @@ pub fn clear_webview2_cache_at(dir: &PathBuf) -> Result<usize, String> {
 }
 
 #[derive(Deserialize)]
+struct GithubAssetDto {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+#[derive(Deserialize)]
 struct GithubReleaseDto {
     tag_name: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    assets: Vec<GithubAssetDto>,
+}
+
+pub fn update_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("better-alerts-update")
+}
+
+pub fn cleanup_old_temp_installers() {
+    let dir = update_temp_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+pub fn is_trusted_github_asset_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "github.com" {
+        path.to_ascii_lowercase()
+            .starts_with(&format!("/{}/", GITHUB_REPO.to_ascii_lowercase()))
+    } else {
+        host_lower == "githubusercontent.com" || host_lower.ends_with(".githubusercontent.com")
+    }
+}
+
+pub fn parse_sha256_text(raw: &str) -> Option<String> {
+    let first = raw.split_whitespace().next()?;
+    if first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(first.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 verification failed (expected {}, got {actual}).",
+            expected_hex.trim()
+        ))
+    }
+}
+
+pub fn download_and_verify_update_installer(
+    latest_version: &str,
+    installer_url: &str,
+    sha256_url: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    if !is_trusted_github_asset_url(installer_url) || !is_trusted_github_asset_url(sha256_url) {
+        return Err("Refusing update download from untrusted host URL.".to_string());
+    }
+
+    let clean_ver: String = latest_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    let ver_tag = if clean_ver.is_empty() {
+        "latest"
+    } else {
+        clean_ver.as_str()
+    };
+
+    let dir = update_temp_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating update folder {}: {e}", dir.display()))?;
+    let part_path = dir.join(format!("BetterAlerts-Setup-v{ver_tag}.exe.part"));
+    let final_path = dir.join(format!("BetterAlerts-Setup-v{ver_tag}.exe"));
+    let _ = fs::remove_file(&part_path);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Runtime init failed: {e}"))?;
+
+    let download_res: Result<(), String> = rt.block_on(async {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("Too many redirects");
+            }
+            let next_url = attempt.url().as_str();
+            if is_trusted_github_asset_url(next_url) {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to untrusted host")
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .redirect(policy)
+            .user_agent(format!("BetterAlerts/{PLUGIN_VERSION}"))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        let sha_resp = client
+            .get(sha256_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading checksum: {e}"))?;
+        if !sha_resp.status().is_success() {
+            return Err(format!(
+                "Checksum download returned HTTP {}",
+                sha_resp.status()
+            ));
+        }
+        let sha_bytes = sha_resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading checksum: {e}"))?;
+        if sha_bytes.len() > 4096 {
+            return Err("Checksum file unexpectedly large.".to_string());
+        }
+        let sha_text = String::from_utf8_lossy(&sha_bytes);
+        let expected_hash = parse_sha256_text(&sha_text)
+            .ok_or_else(|| "Checksum file did not contain a valid SHA-256 hash.".to_string())?;
+
+        let mut exe_resp = client
+            .get(installer_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading installer: {e}"))?;
+        if !exe_resp.status().is_success() {
+            return Err(format!(
+                "Installer download returned HTTP {}",
+                exe_resp.status()
+            ));
+        }
+
+        const MAX_INSTALLER_BYTES: u64 = 50 * 1024 * 1024;
+        let mut out_file = fs::File::create(&part_path)
+            .map_err(|e| format!("Failed creating {}: {e}", part_path.display()))?;
+        let mut total_bytes: u64 = 0;
+        while let Some(chunk) = exe_resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Installer stream failed: {e}"))?
+        {
+            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            if total_bytes > MAX_INSTALLER_BYTES {
+                return Err("Installer exceeds 50 MB size limit.".to_string());
+            }
+            out_file
+                .write_all(&chunk)
+                .map_err(|e| format!("Failed writing installer: {e}"))?;
+        }
+        out_file
+            .flush()
+            .map_err(|e| format!("Failed flushing installer: {e}"))?;
+        drop(out_file);
+
+        if total_bytes < 100 * 1024 {
+            return Err("Downloaded installer file is unexpectedly small.".to_string());
+        }
+
+        verify_file_sha256(&part_path, &expected_hash)
+    });
+
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    let _ = fs::remove_file(&final_path);
+    fs::rename(&part_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("Failed finalizing {}: {e}", final_path.display())
+    })?;
+    Ok(final_path)
 }
 
 pub fn check_for_updates() -> UpdateCheckResult {
@@ -428,10 +643,24 @@ pub fn check_for_updates() -> UpdateCheckResult {
             } else {
                 release.html_url
             };
+            let installer_url = release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("BetterAlerts-Setup.exe"))
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| is_trusted_github_asset_url(u));
+            let sha256_url = release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("BetterAlerts-Setup.exe.sha256"))
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| is_trusted_github_asset_url(u));
             UpdateCheckResult::UpdateAvailable {
                 current_version: PLUGIN_VERSION.to_string(),
                 latest_version: latest_clean,
                 url,
+                installer_url,
+                sha256_url,
             }
         } else {
             UpdateCheckResult::UpToDate {
@@ -599,5 +828,41 @@ mod tests {
         assert_eq!(freed, 3072);
         assert_eq!(media_cache_stats_at(&dir), (0, 0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_url_and_sha256_verification_work() {
+        assert!(is_trusted_github_asset_url(
+            "https://github.com/Kurei1/Better-Alerts/releases/download/v0.2.3/BetterAlerts-Setup.exe"
+        ));
+        assert!(is_trusted_github_asset_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/abc"
+        ));
+        assert!(!is_trusted_github_asset_url(
+            "http://github.com/Kurei1/Better-Alerts/releases/download/v0.2.3/BetterAlerts-Setup.exe"
+        ));
+        assert!(!is_trusted_github_asset_url(
+            "https://github.com/evil/repo/releases/download/v1.0/Setup.exe"
+        ));
+        assert!(!is_trusted_github_asset_url("https://evil.com/Setup.exe"));
+
+        let h = "b9227a2ed84f72509391e664c42263df56bb003ce3585235894056c2c6de2336";
+        assert_eq!(
+            parse_sha256_text(&format!("{h} *BetterAlerts-Setup.exe\n")).as_deref(),
+            Some(h)
+        );
+        assert!(parse_sha256_text("not-a-hash").is_none());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ba_sha_verify_{nanos}.bin"));
+        fs::write(&tmp, b"hello").unwrap();
+        // SHA-256("hello")
+        let hello_hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_file_sha256(&tmp, hello_hash).is_ok());
+        assert!(verify_file_sha256(&tmp, h).is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }

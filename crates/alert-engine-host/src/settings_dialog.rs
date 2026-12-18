@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alert_engine_core::plugin_settings::{
     app_root_dir, check_for_updates, clear_media_cache_at, clear_webview2_cache_for,
-    load_global_settings_for, media_cache_dir_path_for, media_cache_stats_for,
-    reset_global_settings_for, save_global_settings_for, GlobalPluginSettings, HostApp,
-    UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME, PLUGIN_VERSION, SUPPORT_DEV_URL,
+    download_and_verify_update_installer, load_global_settings_for, media_cache_dir_path_for,
+    media_cache_stats_for, reset_global_settings_for, save_global_settings_for,
+    GlobalPluginSettings, HostApp, UpdateCheckResult, GITHUB_REPO, GITHUB_REPO_URL, PLUGIN_NAME,
+    PLUGIN_VERSION, SUPPORT_DEV_URL,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -50,6 +51,7 @@ static ORIG_BTN_PROC: AtomicUsize = AtomicUsize::new(0);
 
 const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../assets/better-alerts-64.png");
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 20;
+const WM_APP_DOWNLOAD_RESULT: u32 = WM_APP + 21;
 
 const IDC_FORCE_GPU: i32 = 101;
 const IDC_DISABLE_BG: i32 = 102;
@@ -97,7 +99,8 @@ struct DialogState {
     settings: GlobalPluginSettings,
     status_text: String,
     status_tone: StatusTone,
-    update_available: Option<(String, String)>,
+    update_available: Option<(String, String, Option<String>, Option<String>)>,
+    downloading_update: bool,
     hicon: HICON,
     font_title: HFONT,
     font_bold: HFONT,
@@ -125,6 +128,7 @@ impl DialogState {
             status_text,
             status_tone: StatusTone::Info,
             update_available: None,
+            downloading_update: false,
             hicon,
             font_title: make_font(20, FW_BOLD.0 as i32),
             font_bold: make_font(14, FW_SEMIBOLD.0 as i32),
@@ -392,6 +396,52 @@ fn spawn_update_check(hwnd: HWND, silent_if_current: bool) {
                 HWND(hwnd_raw as *mut _),
                 WM_APP_UPDATE_RESULT,
                 WPARAM(wp),
+                LPARAM(boxed as isize),
+            )
+        }
+        .is_err()
+        {
+            unsafe { drop(Box::from_raw(boxed)) };
+        }
+    });
+}
+
+fn start_verified_update_download(
+    hwnd: HWND,
+    state: &mut DialogState,
+    ver: String,
+    html_url: String,
+    installer_url: Option<String>,
+    sha256_url: Option<String>,
+) {
+    if state.downloading_update {
+        return;
+    }
+    let (Some(inst_u), Some(sha_u)) = (installer_url, sha256_url) else {
+        open_url_or_path(&html_url);
+        return;
+    };
+    state.downloading_update = true;
+    if let Ok(btn) = unsafe { GetDlgItem(hwnd, IDC_BTN_CHECK_UPDATE) } {
+        let _ = unsafe { InvalidateRect(btn, None, false) };
+    }
+    unsafe {
+        set_status(
+            hwnd,
+            state,
+            format!("Downloading & verifying Better Alerts v{ver}..."),
+            StatusTone::Info,
+        );
+    }
+    let hwnd_raw = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let res = download_and_verify_update_installer(&ver, &inst_u, &sha_u);
+        let boxed = Box::into_raw(Box::new(res));
+        if unsafe {
+            PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_DOWNLOAD_RESULT,
+                WPARAM(0),
                 LPARAM(boxed as isize),
             )
         }
@@ -897,7 +947,17 @@ unsafe extern "system" fn dialog_wnd_proc(
                 IDC_BTN_RESET => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Reset to Defaults", state.font_bold),
                 IDC_BTN_CLEAR_CACHE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Clear Cache", state.font_bold),
                 IDC_BTN_CHECK_UPDATE => {
-                    if let Some((ref ver, _)) = state.update_available {
+                    if state.downloading_update {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            false,
+                            "Downloading...",
+                            state.font_bold,
+                        );
+                    } else if let Some((ref ver, _, _, _)) = state.update_available {
                         draw_pill_button(
                             dis.hDC,
                             dis.rcItem,
@@ -1030,9 +1090,9 @@ unsafe extern "system" fn dialog_wnd_proc(
                     }
                 }
                 IDC_BTN_CHECK_UPDATE => {
-                    if let Some((_, ref url)) = state.update_available {
-                        open_url_or_path(url);
-                    } else {
+                    if let Some((ver, html_url, inst_u, sha_u)) = state.update_available.clone() {
+                        start_verified_update_download(hwnd, state, ver, html_url, inst_u, sha_u);
+                    } else if !state.downloading_update {
                         set_status(
                             hwnd,
                             state,
@@ -1076,21 +1136,36 @@ unsafe extern "system" fn dialog_wnd_proc(
                             current_version,
                             latest_version,
                             url,
+                            installer_url,
+                            sha256_url,
                         } => {
-                            state.update_available = Some((latest_version.clone(), url.clone()));
+                            state.update_available = Some((
+                                latest_version.clone(),
+                                url.clone(),
+                                installer_url.clone(),
+                                sha256_url.clone(),
+                            ));
                             if let Ok(btn) = GetDlgItem(hwnd, IDC_BTN_CHECK_UPDATE) {
                                 let _ = InvalidateRect(btn, None, false);
                             }
                             set_status(
                                 hwnd,
                                 state,
-                                format!("Update available: v{current_version} -> v{latest_version} — click 'Update' to download."),
+                                format!("Update available: v{current_version} -> v{latest_version} — click 'Update' to install."),
                                 StatusTone::Success,
                             );
                             if !is_auto {
-                                let msg_w = to_wide(&format!(
-                                    "A new version of {PLUGIN_NAME} is available!\n\nInstalled: v{current_version}\nLatest: v{latest_version}\n\nOpen the GitHub download page now?"
-                                ));
+                                let can_auto_dl = installer_url.is_some() && sha256_url.is_some();
+                                let prompt = if can_auto_dl {
+                                    format!(
+                                        "A new version of {PLUGIN_NAME} is available!\n\nInstalled: v{current_version}\nLatest: v{latest_version}\n\nDownload, verify SHA-256, and launch the updater now?"
+                                    )
+                                } else {
+                                    format!(
+                                        "A new version of {PLUGIN_NAME} is available!\n\nInstalled: v{current_version}\nLatest: v{latest_version}\n\nOpen the GitHub download page now?"
+                                    )
+                                };
+                                let msg_w = to_wide(&prompt);
                                 let cap_w = to_wide("Better Alerts - Update Available");
                                 let choice = MessageBoxW(
                                     hwnd,
@@ -1099,7 +1174,14 @@ unsafe extern "system" fn dialog_wnd_proc(
                                     MB_YESNO | MB_ICONINFORMATION,
                                 );
                                 if choice == IDYES {
-                                    open_url_or_path(&url);
+                                    start_verified_update_download(
+                                        hwnd,
+                                        state,
+                                        latest_version,
+                                        url,
+                                        installer_url,
+                                        sha256_url,
+                                    );
                                 }
                             }
                         }
@@ -1111,6 +1193,53 @@ unsafe extern "system" fn dialog_wnd_proc(
                                     format!("Update check failed: {err}"),
                                     StatusTone::Error,
                                 );
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOWNLOAD_RESULT => {
+            if lparam.0 != 0 {
+                let res = Box::from_raw(lparam.0 as *mut Result<std::path::PathBuf, String>);
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.downloading_update = false;
+                    if let Ok(btn) = GetDlgItem(hwnd, IDC_BTN_CHECK_UPDATE) {
+                        let _ = InvalidateRect(btn, None, false);
+                    }
+                    match *res {
+                        Ok(exe_path) => {
+                            set_status(
+                                hwnd,
+                                state,
+                                "SHA-256 verified — launching Better Alerts installer...".into(),
+                                StatusTone::Success,
+                            );
+                            open_url_or_path(&exe_path.to_string_lossy());
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(err) => {
+                            set_status(
+                                hwnd,
+                                state,
+                                format!("Update download failed: {err}"),
+                                StatusTone::Error,
+                            );
+                            if let Some((_, ref html_url, _, _)) = state.update_available {
+                                let msg_w = to_wide(&format!(
+                                    "Automatic update verification failed:\n{err}\n\nOpen the GitHub Releases page in your browser instead?"
+                                ));
+                                let cap_w = to_wide("Better Alerts - Update Error");
+                                let choice = MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(msg_w.as_ptr()),
+                                    PCWSTR(cap_w.as_ptr()),
+                                    MB_YESNO | MB_ICONINFORMATION,
+                                );
+                                if choice == IDYES {
+                                    open_url_or_path(html_url);
+                                }
                             }
                         }
                     }
