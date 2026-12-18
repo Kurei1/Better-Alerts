@@ -24,17 +24,18 @@ use obs_ffi::{
     gs_draw_sprite, gs_effect_get_param_by_name, gs_effect_loop, gs_effect_set_texture,
     gs_get_device_obj, gs_texture_create, gs_texture_destroy, gs_texture_open_shared,
     gs_texture_set_image, obs_data_release, obs_enter_graphics, obs_get_base_effect,
-    obs_leave_graphics, obs_log, obs_register_source_s, obs_source_get_settings,
-    obs_source_update_properties, GsEffect, GsTexture, ObsData, ObsModule, ObsSource,
-    ObsSourceInfo, GS_DYNAMIC, GS_RGBA, LIBOBS_API_VER, LOG_INFO, LOG_WARNING,
-    OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_ICON_TYPE_BROWSER, OBS_SOURCE_CUSTOM_DRAW,
-    OBS_SOURCE_SRGB, OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_VIDEO,
+    obs_leave_graphics, obs_log, obs_register_source_s, obs_source_active,
+    obs_source_get_settings, obs_source_showing, obs_source_update_properties, GsEffect,
+    GsTexture, ObsData, ObsModule, ObsSource, ObsSourceInfo, GS_DYNAMIC, GS_RGBA, LIBOBS_API_VER,
+    LOG_INFO, LOG_WARNING, OBS_EFFECT_PREMULTIPLIED_ALPHA, OBS_ICON_TYPE_BROWSER,
+    OBS_SOURCE_CUSTOM_DRAW, OBS_SOURCE_SRGB, OBS_SOURCE_TYPE_INPUT, OBS_SOURCE_VIDEO,
 };
 use parking_lot::Mutex;
 use properties::{
     get_bool, get_defaults, get_i64, get_properties, get_str, set_str, update_status_on_source,
     PROP_ALERT_URL, PROP_CAPTURED_RULES_JSON, PROP_CAPTURED_TAGS_DISPLAY, PROP_CONN_STATUS,
-    PROP_HEIGHT, PROP_LISTEN_STATUS, PROP_MUTE_AUDIO, PROP_SPECIAL_LAYER, PROP_WIDTH,
+    PROP_HEIGHT, PROP_LISTEN_STATUS, PROP_MUTE_AUDIO, PROP_SHUTDOWN_HIDDEN, PROP_SPECIAL_LAYER,
+    PROP_WIDTH,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
@@ -115,6 +116,17 @@ impl SafeSourceRef {
         }
     }
 
+    pub fn is_visible_in_obs(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.source.lock();
+        if (*guard).is_null() {
+            return true;
+        }
+        unsafe { obs_source_showing(*guard) || obs_source_active(*guard) }
+    }
+
     fn clear(&self) {
         self.alive.store(false, Ordering::Release);
         *self.source.lock() = ptr::null_mut();
@@ -128,6 +140,9 @@ struct RenderState {
     backend_height: u32,
     alert_url: String,
     mute_audio: bool,
+    shutdown_when_hidden: bool,
+    is_visible: bool,
+    navigated_active: bool,
     special_mode: bool,
     listening: bool,
     captured_rules: Vec<CapturedAlertRule>,
@@ -153,6 +168,9 @@ impl Default for RenderState {
             backend_height: 0,
             alert_url: String::new(),
             mute_audio: false,
+            shutdown_when_hidden: false,
+            is_visible: false,
+            navigated_active: false,
             special_mode: false,
             listening: false,
             captured_rules: Vec::new(),
@@ -395,13 +413,15 @@ impl AlertSourceState {
         let height = get_i64(settings, PROP_HEIGHT, 1080).clamp(128, 2160) as u32;
         let alert_url = get_str(settings, PROP_ALERT_URL).trim().to_string();
         let mute_audio = get_bool(settings, PROP_MUTE_AUDIO, false);
+        let shutdown_when_hidden = get_bool(settings, PROP_SHUTDOWN_HIDDEN, false);
         let special_mode = get_bool(settings, PROP_SPECIAL_LAYER, false);
         let rules_raw = get_str(settings, PROP_CAPTURED_RULES_JSON);
+        let obs_visible = self.source_ref.is_visible_in_obs();
 
         let (prev_url, prev_mute, prev_w, prev_h, had_backend, current_rules, current_listening) = {
             let mut r = self.render.lock();
             let prev_url = r.alert_url.clone();
-            let prev_mute = r.mute_audio;
+            let prev_mute = r.mute_audio || !r.is_visible;
             let prev_w = r.width;
             let prev_h = r.height;
             let had_backend = r.backend.is_some();
@@ -410,6 +430,8 @@ impl AlertSourceState {
             r.height = height;
             r.alert_url = alert_url.clone();
             r.mute_audio = mute_audio;
+            r.shutdown_when_hidden = shutdown_when_hidden;
+            r.is_visible = obs_visible;
             r.special_mode = special_mode;
             if !special_mode {
                 r.listening = false;
@@ -459,41 +481,57 @@ impl AlertSourceState {
             return;
         }
 
+        let effective_muted = mute_audio || !obs_visible;
         let need_navigate = is_initial || !had_backend || size_changed || prev_url != alert_url;
-        let need_mute_sync = is_initial || !had_backend || size_changed || prev_mute != mute_audio;
+        let need_mute_sync = is_initial || !had_backend || size_changed || prev_mute != effective_muted;
 
         let new_status = {
             let mut r = self.render.lock();
-            let Some(backend) = r.backend.as_mut() else {
+            if r.backend.is_none() {
                 return;
-            };
-            let vt = backend.vtable();
-
+            }
             if need_mute_sync {
-                let vol = if mute_audio { 0.0 } else { 1.0 };
+                let vt = r.backend.as_mut().unwrap().vtable();
+                let vol = if effective_muted { 0.0 } else { 1.0 };
                 (vt.set_volume)(vt.instance, vol);
             }
 
             if alert_url.is_empty() {
-                if need_navigate {
+                if need_navigate || r.navigated_active {
+                    let vt = r.backend.as_mut().unwrap().vtable();
                     (vt.stop)(vt.instance);
                     (vt.clear)(vt.instance);
+                    r.navigated_active = false;
                 }
                 "Idle — Enter an Alert URL".to_string()
             } else if !is_supported_alert_url(&alert_url) {
-                if need_navigate {
+                if need_navigate || r.navigated_active {
+                    let vt = r.backend.as_mut().unwrap().vtable();
                     (vt.stop)(vt.instance);
+                    r.navigated_active = false;
                 }
                 "Unsupported URL (expected https://, http://, ws://, wss://, or file://)"
                     .to_string()
+            } else if shutdown_when_hidden && !obs_visible {
+                if need_navigate || r.navigated_active {
+                    let vt = r.backend.as_mut().unwrap().vtable();
+                    (vt.stop)(vt.instance);
+                    (vt.clear)(vt.instance);
+                    r.navigated_active = false;
+                }
+                "Paused (not visible)".to_string()
             } else {
-                if need_navigate {
+                let must_nav = need_navigate || !r.navigated_active;
+                if must_nav {
                     if let Ok(c_url) = CString::new(alert_url.as_str()) {
+                        let vt = r.backend.as_mut().unwrap().vtable();
                         let rc = (vt.play)(vt.instance, c_url.as_ptr(), ptr::null(), true);
                         if rc != ALERT_OK {
+                            r.navigated_active = false;
                             format!("WebView2 navigation failed (code {rc})")
                         } else {
-                            let muted_suffix = if mute_audio { " [Muted]" } else { "" };
+                            r.navigated_active = true;
+                            let muted_suffix = if mute_audio { " [Muted]" } else if !obs_visible { " [Hidden/Muted]" } else { "" };
                             format!(
                                 "Active ({width}x{height}){muted_suffix}: {}",
                                 summarize_url(&alert_url)
@@ -503,7 +541,7 @@ impl AlertSourceState {
                         "Invalid Alert URL (contains null byte)".to_string()
                     }
                 } else {
-                    let muted_suffix = if mute_audio { " [Muted]" } else { "" };
+                    let muted_suffix = if mute_audio { " [Muted]" } else if !obs_visible { " [Hidden/Muted]" } else { "" };
                     format!(
                         "Active ({width}x{height}){muted_suffix}: {}",
                         summarize_url(&alert_url)
@@ -524,10 +562,70 @@ impl AlertSourceState {
         self.sync_routing_and_broadcast();
     }
 
+    fn sync_visibility(&self, visible_hint: bool) {
+        let obs_visible = self.source_ref.is_visible_in_obs() || visible_hint;
+        let mut need_routing_sync = false;
+        let updated_status: Option<String> = {
+            let mut r = self.render.lock();
+            r.is_visible = obs_visible;
+            let effective_muted = r.mute_audio || !obs_visible;
+            let url = r.alert_url.clone();
+            let width = r.width;
+            let height = r.height;
+            let shutdown = r.shutdown_when_hidden;
+            let was_active = r.navigated_active;
+            if let Some(backend) = r.backend.as_mut() {
+                let vt = backend.vtable();
+                (vt.set_volume)(vt.instance, if effective_muted { 0.0 } else { 1.0 });
+                if shutdown && !obs_visible {
+                    if was_active {
+                        (vt.stop)(vt.instance);
+                        (vt.clear)(vt.instance);
+                        r.navigated_active = false;
+                        Some("Paused (not visible)".to_string())
+                    } else {
+                        None
+                    }
+                } else if !url.is_empty() && is_supported_alert_url(&url) {
+                    if !was_active {
+                        if let Ok(c_url) = CString::new(url.as_str()) {
+                            let rc = (vt.play)(vt.instance, c_url.as_ptr(), ptr::null(), true);
+                            if rc == ALERT_OK {
+                                r.navigated_active = true;
+                                need_routing_sync = true;
+                            }
+                        }
+                    }
+                    let muted_suffix = if r.mute_audio { " [Muted]" } else if !obs_visible { " [Hidden/Muted]" } else { "" };
+                    Some(format!(
+                        "Active ({width}x{height}){muted_suffix}: {}",
+                        summarize_url(&url)
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(status) = updated_status {
+            let mut r = self.render.lock();
+            if r.last_status != status {
+                r.last_status = status.clone();
+                drop(r);
+                update_status_on_source(&self.source_ref, &status);
+            }
+        }
+        if need_routing_sync {
+            self.sync_routing_and_broadcast();
+        }
+    }
+
     pub fn reload_page(&self) {
-        let (width, height, alert_url, mute_audio) = {
-            let r = self.render.lock();
-            (r.width, r.height, r.alert_url.clone(), r.mute_audio)
+        let (width, height, alert_url, mute_audio, is_visible) = {
+            let mut r = self.render.lock();
+            r.is_visible = self.source_ref.is_visible_in_obs();
+            (r.width, r.height, r.alert_url.clone(), r.mute_audio, r.is_visible)
         };
 
         if let Err(err) = self.ensure_backend_ready(width, height) {
@@ -537,25 +635,30 @@ impl AlertSourceState {
 
         let status = {
             let mut r = self.render.lock();
-            if let Some(backend) = r.backend.as_mut() {
-                let vt = backend.vtable();
-                (vt.set_volume)(vt.instance, if mute_audio { 0.0 } else { 1.0 });
+            if r.backend.is_some() {
+                let effective_muted = mute_audio || !is_visible;
+                let vt = r.backend.as_mut().unwrap().vtable();
+                (vt.set_volume)(vt.instance, if effective_muted { 0.0 } else { 1.0 });
                 if alert_url.trim().is_empty() {
                     (vt.stop)(vt.instance);
                     (vt.clear)(vt.instance);
+                    r.navigated_active = false;
                     "Idle — Enter an Alert URL".to_string()
                 } else if !is_supported_alert_url(&alert_url) {
+                    r.navigated_active = false;
                     "Unsupported URL (expected https://, http://, ws://, wss://, or file://)"
                         .to_string()
                 } else if let Ok(c_url) = CString::new(alert_url.as_str()) {
                     (vt.stop)(vt.instance);
                     let rc = (vt.play)(vt.instance, c_url.as_ptr(), ptr::null(), true);
                     if rc == ALERT_OK {
+                        r.navigated_active = true;
                         format!(
                             "Reloaded ({width}x{height}): {}",
                             summarize_url(&alert_url)
                         )
                     } else {
+                        r.navigated_active = false;
                         format!("Reload failed (code {rc})")
                     }
                 } else {
@@ -730,6 +833,34 @@ unsafe extern "C" fn source_update(data: *mut c_void, settings: *mut ObsData) {
     state.apply_settings(settings, false);
 }
 
+unsafe extern "C" fn source_activate(data: *mut c_void) {
+    if !data.is_null() {
+        let state = &*(data as *mut AlertSourceState);
+        state.sync_visibility(true);
+    }
+}
+
+unsafe extern "C" fn source_deactivate(data: *mut c_void) {
+    if !data.is_null() {
+        let state = &*(data as *mut AlertSourceState);
+        state.sync_visibility(false);
+    }
+}
+
+unsafe extern "C" fn source_show(data: *mut c_void) {
+    if !data.is_null() {
+        let state = &*(data as *mut AlertSourceState);
+        state.sync_visibility(true);
+    }
+}
+
+unsafe extern "C" fn source_hide(data: *mut c_void) {
+    if !data.is_null() {
+        let state = &*(data as *mut AlertSourceState);
+        state.sync_visibility(false);
+    }
+}
+
 unsafe extern "C" fn source_video_tick(data: *mut c_void, seconds: f32) {
     if data.is_null() {
         return;
@@ -889,6 +1020,10 @@ pub extern "C" fn obs_module_load() -> bool {
         get_defaults: Some(get_defaults),
         get_properties: Some(get_properties),
         update: Some(source_update),
+        activate: Some(source_activate),
+        deactivate: Some(source_deactivate),
+        show: Some(source_show),
+        hide: Some(source_hide),
         video_tick: Some(source_video_tick),
         video_render: Some(source_video_render),
         icon_type: if host_app == HostApp::Obs {

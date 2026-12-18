@@ -75,9 +75,10 @@ const UI_ANCHORS: &[UiAnchor] = &[
 const EDIT_MENU_PREFIX: &str = "appendEditMenuItems(){";
 const DUPLICATE_MENU_LEGACY_START: &str = "if(this.source&&\"browser_source\"===this.source.type){this.append({label:\"Duplicate as Better Alert\"";
 const DUPLICATE_MENU_LEGACY_V2: &str = "/*ba_dup_v2*/";
-const DUPLICATE_MENU_MARKER: &str = "/*ba_dup_v3*/";
+const DUPLICATE_MENU_LEGACY_V3: &str = "/*ba_dup_v3*/";
+const DUPLICATE_MENU_MARKER: &str = "/*ba_dup_v4*/";
 const DUPLICATE_MENU_INJECTION: &str = concat!(
-    "/*ba_dup_v3*/",
+    "/*ba_dup_v4*/",
     "if(this.source&&\"browser_source\"===this.source.type){",
     "this.append({label:\"Duplicate as Better Alert\",click:async()=>{try{",
     "const src=this.source,sc=this.scene||(this.scenesService&&this.scenesService.views&&this.scenesService.views.activeScene),ecs=this.editorCommandsService;",
@@ -96,7 +97,7 @@ const DUPLICATE_MENU_INJECTION: &str = concat!(
     "const lastSel=this.options&&this.options.showSceneItemMenu&&selSvc&&selSvc.getLastSelected?selSvc.getLastSelected():null;",
     "const orig=(lastSel&&lastSel.sourceId===src.sourceId)?lastSel:(sc.getItems?sc.getItems().find((it=>it.sourceId===src.sourceId)):null);",
     "const disp=(orig&&orig.display)||(this.options&&this.options.display)||\"horizontal\";",
-    "const nativeSettings={alert_endpoint_url:url,canvas_width:w,canvas_height:h,mute_audio:Boolean(src.muted)};",
+    "const nativeSettings={alert_endpoint_url:url,canvas_width:w,canvas_height:h,mute_audio:Boolean(src.muted),shutdown_when_hidden:Boolean(pmap.shutdown)};",
     "const created=await ecs.actions.return.executeCommand(\"CreateNewItemCommand\",sc.id,newName,\"native_alert_player\",nativeSettings,{sourceAddOptions:{},display:disp});",
     "const newId=created&&(created.sceneItemId||created.id);",
     "if(!newId)return;",
@@ -324,7 +325,8 @@ pub fn patch_renderer_bundle_js(js: &str) -> Result<Option<String>, String> {
             .unwrap_or_else(|| work.len().min(body_start + 16384));
         if !work[body_start..body_end].contains(DUPLICATE_MENU_MARKER) {
             let body_slice = &work[body_start..body_end];
-            if body_slice.starts_with(DUPLICATE_MENU_LEGACY_V2)
+            if body_slice.starts_with(DUPLICATE_MENU_LEGACY_V3)
+                || body_slice.starts_with(DUPLICATE_MENU_LEGACY_V2)
                 || body_slice.starts_with(DUPLICATE_MENU_LEGACY_START)
             {
                 if let Some(open_rel) = body_slice.find('{') {

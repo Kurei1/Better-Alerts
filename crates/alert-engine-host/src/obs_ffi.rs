@@ -172,6 +172,8 @@ extern "C" {
     pub fn obs_source_output_audio(source: *mut ObsSource, audio: *const ObsSourceAudio);
     pub fn obs_source_update_properties(source: *mut ObsSource);
     pub fn obs_source_get_settings(source: *mut ObsSource) -> *mut ObsData;
+    pub fn obs_source_showing(source: *mut ObsSource) -> bool;
+    pub fn obs_source_active(source: *mut ObsSource) -> bool;
     pub fn obs_data_release(data: *mut ObsData);
     pub fn obs_get_base_effect(effect: c_int) -> *mut GsEffect;
     pub fn obs_enter_graphics();
@@ -293,6 +295,14 @@ pub unsafe extern "C" fn obs_source_update_properties(_source: *mut ObsSource) {
 #[cfg(test)]
 pub unsafe extern "C" fn obs_source_get_settings(_source: *mut ObsSource) -> *mut ObsData {
     std::ptr::null_mut()
+}
+#[cfg(test)]
+pub unsafe extern "C" fn obs_source_showing(_source: *mut ObsSource) -> bool {
+    true
+}
+#[cfg(test)]
+pub unsafe extern "C" fn obs_source_active(_source: *mut ObsSource) -> bool {
+    true
 }
 #[cfg(test)]
 pub unsafe extern "C" fn obs_data_release(_data: *mut ObsData) {}

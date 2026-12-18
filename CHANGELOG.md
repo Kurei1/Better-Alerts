@@ -12,6 +12,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.2.3] - 2026-12-18
+
+### Added
+- **Auto-Mute Hidden Layers & Inactive Scenes:** Hooked `libobs` `activate`, `deactivate`, `show`, and `hide` callbacks via `obs_source_showing` and `obs_source_active` so WebView2 sources in inactive scenes or hidden eye-off layers are muted automatically until shown.
+- **"Shutdown source when not visible" Option:** Added a per-source checkbox below `Mute Audio` (also copied when using Streamlabs **Duplicate as Better Alert**) to unload hidden/inactive pages cleanly (`about:blank`) and reload automatically when visible again.
+- **Automatic Update Check in Plugin Settings:** Opening **Open Plugin Settings** now checks GitHub Releases automatically in the background and highlights the update button as `Update (v...)` when a newer version is available.
+
+---
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

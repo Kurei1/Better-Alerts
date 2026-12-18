@@ -15,6 +15,7 @@ pub const PROP_ALERT_URL: &CStr = c"alert_endpoint_url";
 pub const PROP_WIDTH: &CStr = c"canvas_width";
 pub const PROP_HEIGHT: &CStr = c"canvas_height";
 pub const PROP_MUTE_AUDIO: &CStr = c"mute_audio";
+pub const PROP_SHUTDOWN_HIDDEN: &CStr = c"shutdown_when_hidden";
 pub const PROP_SPECIAL_LAYER: &CStr = c"special_alert_layer";
 pub const PROP_CAPTURED_TAGS_DISPLAY: &CStr = c"captured_alerts_display";
 pub const PROP_LISTEN_STATUS: &CStr = c"listen_status";
@@ -33,6 +34,7 @@ pub unsafe extern "C" fn get_defaults(settings: *mut ObsData) {
     obs_data_set_default_int(settings, PROP_WIDTH.as_ptr(), 1920);
     obs_data_set_default_int(settings, PROP_HEIGHT.as_ptr(), 1080);
     obs_data_set_default_bool(settings, PROP_MUTE_AUDIO.as_ptr(), false);
+    obs_data_set_default_bool(settings, PROP_SHUTDOWN_HIDDEN.as_ptr(), false);
     obs_data_set_default_bool(settings, PROP_SPECIAL_LAYER.as_ptr(), false);
     obs_data_set_default_string(
         settings,
@@ -84,6 +86,11 @@ pub unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut ObsProperties
         props,
         PROP_MUTE_AUDIO.as_ptr(),
         c"Mute Audio".as_ptr(),
+    );
+    obs_properties_add_bool(
+        props,
+        PROP_SHUTDOWN_HIDDEN.as_ptr(),
+        c"Shutdown source when not visible".as_ptr(),
     );
     let special_prop = obs_properties_add_bool(
         props,

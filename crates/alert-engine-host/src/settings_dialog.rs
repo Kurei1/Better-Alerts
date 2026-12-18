@@ -97,6 +97,7 @@ struct DialogState {
     settings: GlobalPluginSettings,
     status_text: String,
     status_tone: StatusTone,
+    update_available: Option<(String, String)>,
     hicon: HICON,
     font_title: HFONT,
     font_bold: HFONT,
@@ -123,6 +124,7 @@ impl DialogState {
             settings: load_global_settings_for(host_app),
             status_text,
             status_tone: StatusTone::Info,
+            update_available: None,
             hicon,
             font_title: make_font(20, FW_BOLD.0 as i32),
             font_bold: make_font(14, FW_SEMIBOLD.0 as i32),
@@ -367,6 +369,7 @@ fn run_dialog_loop(host_app: HostApp) {
 
         DIALOG_HWND.store(hwnd.0 as usize, Ordering::Release);
         bring_window_to_front(hwnd);
+        spawn_update_check(hwnd, true);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -376,6 +379,27 @@ fn run_dialog_loop(host_app: HostApp) {
 
         let _ = UnregisterClassW(class_name, hinst);
     }
+}
+
+fn spawn_update_check(hwnd: HWND, silent_if_current: bool) {
+    let hwnd_raw = hwnd.0 as usize;
+    let wp = if silent_if_current { 1usize } else { 0usize };
+    std::thread::spawn(move || {
+        let res = check_for_updates();
+        let boxed = Box::into_raw(Box::new(res));
+        if unsafe {
+            PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_UPDATE_RESULT,
+                WPARAM(wp),
+                LPARAM(boxed as isize),
+            )
+        }
+        .is_err()
+        {
+            unsafe { drop(Box::from_raw(boxed)) };
+        }
+    });
 }
 
 unsafe extern "system" fn hover_btn_proc(
@@ -872,7 +896,29 @@ unsafe extern "system" fn dialog_wnd_proc(
                 IDC_BTN_SAVE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, true, "Save Settings", state.font_bold),
                 IDC_BTN_RESET => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Reset to Defaults", state.font_bold),
                 IDC_BTN_CLEAR_CACHE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Clear Cache", state.font_bold),
-                IDC_BTN_CHECK_UPDATE => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Check for Updates", state.font_bold),
+                IDC_BTN_CHECK_UPDATE => {
+                    if let Some((ref ver, _)) = state.update_available {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            true,
+                            &format!("Update (v{ver})"),
+                            state.font_bold,
+                        );
+                    } else {
+                        draw_pill_button(
+                            dis.hDC,
+                            dis.rcItem,
+                            pressed,
+                            hovered,
+                            false,
+                            "Check for Updates",
+                            state.font_bold,
+                        );
+                    }
+                }
                 IDC_BTN_OPEN_DIR => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Open Data Folder", state.font_bold),
                 IDC_BTN_OPEN_GITHUB => draw_pill_button(dis.hDC, dis.rcItem, pressed, hovered, false, "Open GitHub", state.font_bold),
                 IDC_BTN_SUPPORT => draw_support_button(dis.hDC, dis.rcItem, pressed, hovered, state.font_bold),
@@ -984,27 +1030,17 @@ unsafe extern "system" fn dialog_wnd_proc(
                     }
                 }
                 IDC_BTN_CHECK_UPDATE => {
-                    set_status(
-                        hwnd,
-                        state,
-                        "Checking GitHub Releases for updates...".into(),
-                        StatusTone::Info,
-                    );
-                    let hwnd_raw = hwnd.0 as usize;
-                    std::thread::spawn(move || {
-                        let res = check_for_updates();
-                        let boxed = Box::into_raw(Box::new(res));
-                        if PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_UPDATE_RESULT,
-                            WPARAM(0),
-                            LPARAM(boxed as isize),
-                        )
-                        .is_err()
-                        {
-                            drop(Box::from_raw(boxed));
-                        }
-                    });
+                    if let Some((_, ref url)) = state.update_available {
+                        open_url_or_path(url);
+                    } else {
+                        set_status(
+                            hwnd,
+                            state,
+                            "Checking GitHub Releases for updates...".into(),
+                            StatusTone::Info,
+                        );
+                        spawn_update_check(hwnd, false);
+                    }
                 }
                 IDC_BTN_OPEN_DIR => {
                     let dir = app_root_dir(state.host_app);
@@ -1019,49 +1055,64 @@ unsafe extern "system" fn dialog_wnd_proc(
         }
         WM_APP_UPDATE_RESULT => {
             if lparam.0 != 0 {
+                let is_auto = wparam.0 != 0;
                 let res = Box::from_raw(lparam.0 as *mut UpdateCheckResult);
                 if let Some(state) = state_from_hwnd(hwnd) {
                     match *res {
                         UpdateCheckResult::UpToDate {
                             current_version,
                             latest_version,
-                        } => set_status(
-                            hwnd,
-                            state,
-                            format!("Up to date (installed v{current_version}, latest v{latest_version})."),
-                            StatusTone::Success,
-                        ),
+                        } => {
+                            if !is_auto {
+                                set_status(
+                                    hwnd,
+                                    state,
+                                    format!("Up to date (installed v{current_version}, latest v{latest_version})."),
+                                    StatusTone::Success,
+                                );
+                            }
+                        }
                         UpdateCheckResult::UpdateAvailable {
                             current_version,
                             latest_version,
                             url,
                         } => {
+                            state.update_available = Some((latest_version.clone(), url.clone()));
+                            if let Ok(btn) = GetDlgItem(hwnd, IDC_BTN_CHECK_UPDATE) {
+                                let _ = InvalidateRect(btn, None, false);
+                            }
                             set_status(
                                 hwnd,
                                 state,
-                                format!("Update available: v{current_version} -> v{latest_version}"),
+                                format!("Update available: v{current_version} -> v{latest_version} — click 'Update' to download."),
                                 StatusTone::Success,
                             );
-                            let msg_w = to_wide(&format!(
-                                "A new version of {PLUGIN_NAME} is available!\n\nInstalled: v{current_version}\nLatest: v{latest_version}\n\nOpen the GitHub download page now?"
-                            ));
-                            let cap_w = to_wide("Better Alerts - Update Available");
-                            let choice = MessageBoxW(
-                                hwnd,
-                                PCWSTR(msg_w.as_ptr()),
-                                PCWSTR(cap_w.as_ptr()),
-                                MB_YESNO | MB_ICONINFORMATION,
-                            );
-                            if choice == IDYES {
-                                open_url_or_path(&url);
+                            if !is_auto {
+                                let msg_w = to_wide(&format!(
+                                    "A new version of {PLUGIN_NAME} is available!\n\nInstalled: v{current_version}\nLatest: v{latest_version}\n\nOpen the GitHub download page now?"
+                                ));
+                                let cap_w = to_wide("Better Alerts - Update Available");
+                                let choice = MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(msg_w.as_ptr()),
+                                    PCWSTR(cap_w.as_ptr()),
+                                    MB_YESNO | MB_ICONINFORMATION,
+                                );
+                                if choice == IDYES {
+                                    open_url_or_path(&url);
+                                }
                             }
                         }
-                        UpdateCheckResult::Error(err) => set_status(
-                            hwnd,
-                            state,
-                            format!("Update check failed: {err}"),
-                            StatusTone::Error,
-                        ),
+                        UpdateCheckResult::Error(err) => {
+                            if !is_auto {
+                                set_status(
+                                    hwnd,
+                                    state,
+                                    format!("Update check failed: {err}"),
+                                    StatusTone::Error,
+                                );
+                            }
+                        }
                     }
                 }
             }
