@@ -53,7 +53,8 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    TranslateMessage, MSG, WM_APP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, MSG, WM_APP, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_WV2_COMMAND: u32 = WM_APP + 1;
@@ -1059,14 +1060,15 @@ unsafe fn init_sta_components(
 
     let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
 
-    // Hidden parent window using built-in "Static" class (permanent user32 wndproc, safe across DLL unloads).
+    // Hidden off-screen, click-through parent window using built-in "Static" class
+    // so WebView2's companion Chrome_WidgetWin_1 never overlaps desktop input.
     let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
         w!("Static"),
         w!("SlobsNativeAlertWebView2"),
-        WS_POPUP,
-        0,
-        0,
+        WS_POPUP | WS_DISABLED,
+        -32000,
+        -32000,
         width as i32,
         height as i32,
         None,

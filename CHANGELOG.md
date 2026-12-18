@@ -12,6 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.2.1] - 2026-12-18
+
+### Fixed
+- **Desktop Click-Blocking While Streaming App Is Open:** Moved the hidden off-screen WebView2 host window (`SlobsNativeAlertWebView2`) to `(-32000, -32000)` with `WS_DISABLED | WS_EX_TRANSPARENT | WS_EX_LAYERED` so `msedgewebview2.exe`'s companion `Chrome_WidgetWin_1` window no longer covers `(0, 0)–(1920, 1080)` and intercepts desktop mouse clicks while Streamlabs Desktop or OBS Studio is running.
+
+---
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
